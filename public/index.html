@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Für Elise Coach</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600&family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a good teacher at the lesson: warm, specific, brief.
+   IDEA: the student's own score, marked up in a teacher's red pencil, with the teacher talking beside it.
+   PICTURE: the engraved Für Elise score itself; mistakes circled and labelled in pencil; the bar being played glows.
+   COLOUR and TYPE: white paper, black engraving ink, red pencil for mistakes, blue pencil for things done well; Newsreader titles, Inter text, Caveat pencil.
+   LAYOUT: score left, conversation right; on phones the score sits on top and the chat below with the Listen button under the thumb. */
+:root{color-scheme:light dark;--bg:light-dark(#f4f3ef,#121212);--panel:light-dark(#ffffff,#1c1c1c);--ink:light-dark(#151515,#ecebe7);--mute:light-dark(#5f5e5a,#a5a39c);--line:light-dark(#dedcd5,#2e2e2c);--red:#cf2f1f;--blue:light-dark(#1f56c4,#7aa6ff);--paper:#ffffff;--score-ink:#151515;--chip:light-dark(#f0eee8,#262625)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow:hidden}
+button,select,input{font:inherit;color:inherit}
+.top{display:flex;align-items:center;gap:12px;padding:10px max(2vw,14px);border-bottom:1px solid var(--line);background:var(--panel)}
+.top h1{font:600 22px/1.05 Newsreader,Georgia,serif;margin:0}
+.top .by{color:var(--mute);font-size:14px}
+.top .sp{flex:1}
+.ib{height:40px;min-width:40px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);cursor:pointer;display:inline-flex;align-items:center;gap:6px;font-size:14px}
+.ib:focus-visible,.btn:focus-visible,#listen:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.ib svg{width:18px;height:18px}
+main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(340px,440px);height:calc(100% - 61px)}
+#scoreWrap{position:relative;background:var(--bg);overflow:hidden;display:flex;flex-direction:column}
+#score{flex:1;overflow-y:auto;padding:18px clamp(10px,3vw,40px) 60px;scroll-behavior:smooth}
+#score svg{display:block;width:100%;max-width:760px;margin:0 auto;background:var(--paper);color:var(--score-ink);border-radius:4px;box-shadow:0 1px 2px #0002,0 8px 30px #0000000d;padding:2% 3%;overflow:visible}
+#score .nh{cursor:pointer}
+#score .nh[data-s=bad]{color:var(--red)}
+#score .nh[data-s=miss]{color:#e08a1e}
+#score .nh[data-s=ok]{color:#1f56c4}
+#score .nh.sound{color:#1f56c4}
+.ring{fill:none;stroke:var(--red);stroke-width:.22;opacity:.85}
+.ring.ok{stroke:#1f56c4}
+.ring.focus{stroke-width:.4;opacity:1}
+.pencil{font:600 2.5px Caveat,cursive;fill:var(--red);opacity:.9}
+.pencil.ok{fill:#1f56c4}
+.pencil.focus{font-size:3.1px;opacity:1}
+.barhi{fill:#ffd84a;opacity:.32}
+.barplay{fill:#1f56c4;opacity:.09}
+.legend{position:absolute;left:12px;bottom:10px;display:flex;gap:12px;font-size:13px;color:var(--mute);background:var(--panel);border:1px solid var(--line);padding:4px 10px;border-radius:99px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:0}
+aside{display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line);height:100%}
+#log{flex:1;overflow-y:auto;padding:16px 14px 8px;display:flex;flex-direction:column;gap:12px}
+.msg{display:flex;flex-direction:column;gap:8px;max-width:100%}
+.msg.student{align-items:flex-end}
+.bubble{padding:10px 13px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.coach .bubble{background:var(--chip);border-top-left-radius:4px}
+.student .bubble{background:var(--ink);color:var(--panel);border-top-right-radius:4px;max-width:85%}
+.status{font-size:14px;color:var(--mute);padding-left:4px}
+.status::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--red);margin-right:8px;animation:pulse 1s infinite alternate}
+.typing::after{content:"…";color:var(--mute)}
+@keyframes pulse{from{opacity:.25}to{opacity:1}}
+.report .bubble,.stop .bubble{background:transparent;border:1px solid var(--line);white-space:normal;padding:14px}
+.stop .bubble{border-color:var(--red);border-width:2px}
+.kicker{font-size:13px;color:var(--mute)}
+.stop .kicker{color:var(--red);font-weight:600}
+.big{font:600 24px/1.1 Newsreader,Georgia,serif;margin:2px 0 6px}
+.lead{font-size:16px;margin:6px 0 10px}
+.wouldstop{border-left:3px solid var(--red);padding:6px 10px;margin:8px 0 12px;font-size:15px;background:light-dark(#fff5f3,#2a1c1a);border-radius:0 8px 8px 0}
+.h{font:600 17px/1.2 Newsreader,Georgia,serif;margin:12px 0 6px}
+.pri{border-top:1px solid var(--line);padding:10px 0 4px}
+.pri p{margin:4px 0 8px;font-size:15px}
+.prihead{all:unset;cursor:pointer;display:flex;gap:10px;align-items:baseline}
+.num{flex:none;width:24px;height:24px;border-radius:50%;background:var(--red);color:#fff;display:inline-grid;place-items:center;font-size:13px;font-weight:600}
+.where{color:var(--mute);font-size:14px}
+.actions{display:flex;flex-wrap:wrap;gap:6px}
+.btn{min-height:36px;padding:6px 12px;border-radius:99px;border:1px solid var(--line);background:var(--panel);cursor:pointer;font-size:14px}
+.btn:hover{border-color:var(--ink)}
+.btn.primary{background:var(--ink);color:var(--panel);border-color:var(--ink)}
+details.more{margin-top:10px;font-size:14px}
+details.more summary{cursor:pointer;color:var(--mute);padding:4px 0}
+.mrow{all:unset;display:flex;gap:10px;padding:6px 4px;border-top:1px solid var(--line);cursor:pointer;width:100%;box-sizing:border-box}
+.mrow:hover{background:var(--chip)}
+.mb{flex:none;width:52px;color:var(--mute)}
+.good{margin-top:12px;color:var(--blue);font-family:Caveat,cursive;font-size:21px;line-height:1.15}
+#playing{margin:0 14px 8px;display:flex;align-items:center;gap:10px;background:#1f56c4;color:#fff;border-radius:12px;padding:8px 8px 8px 14px;font-size:14px}
+#playing[hidden]{display:none}
+#playing .sp{flex:1}
+#playing button{border:0;background:#fff3;color:#fff;border-radius:8px;height:32px;padding:0 12px;cursor:pointer}
+.composer{border-top:1px solid var(--line);padding:10px 12px calc(10px + env(safe-area-inset-bottom));display:flex;gap:8px;align-items:center}
+#listen{flex:none;height:48px;padding:0 18px;border-radius:99px;border:0;background:var(--red);color:#fff;font-weight:600;cursor:pointer;display:flex;align-items:center;gap:8px}
+#listen::before{content:"";width:10px;height:10px;border-radius:50%;background:#fff}
+body[data-mode=live] #listen{background:var(--ink);color:var(--panel)}
+body[data-mode=live] #listen::before{border-radius:2px;background:var(--red);animation:pulse .7s infinite alternate}
+#listen:disabled{opacity:.6;cursor:wait}
+#form{flex:1;display:flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:99px;padding:3px 4px 3px 14px;background:var(--bg)}
+#input{flex:1;border:0;background:transparent;font-size:16px;height:40px;outline:none}
+.round{flex:none;width:38px;height:38px;border-radius:50%;border:0;background:var(--chip);cursor:pointer;display:grid;place-items:center}
+.round svg{width:18px;height:18px}
+#dictate[aria-pressed=true]{background:var(--red);color:#fff}
+dialog{border:1px solid var(--line);border-radius:16px;padding:0;background:var(--panel);color:var(--ink);width:min(520px,94vw)}
+dialog::backdrop{background:#0006}
+.dlg{padding:18px 20px 20px}
+.dlg h2{font:600 22px/1.1 Newsreader,Georgia,serif;margin:0 0 4px}
+.dlg p{margin:6px 0;color:var(--mute);font-size:15px}
+.seg{display:grid;grid-template-columns:repeat(3,1fr);border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:12px 0 6px}
+.seg button{border:0;background:transparent;height:44px;cursor:pointer;font-weight:500}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button[aria-pressed=true]{background:var(--ink);color:var(--panel)}
+.cat{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line);font-size:15px}
+.cat select{height:40px;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:0 8px;font-size:15px}
+.row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-top:1px solid var(--line)}
+.row input{width:22px;height:22px}
+.dlg .foot{display:flex;justify-content:flex-end;margin-top:14px}
+.piece{display:flex;gap:12px;align-items:center;padding:12px;border:1px solid var(--line);border-radius:12px;margin:12px 0}
+.piece b{font-family:Newsreader,Georgia,serif;font-size:18px}
+.piece.off{opacity:.55;border-style:dashed}
+.hint{display:block;font-size:13px;color:var(--mute)}
+.field{width:100%;height:44px;border-radius:10px;border:1px solid var(--line);background:var(--bg);padding:0 12px;font-size:16px}
+.field.sm{width:auto}
+#dev{display:none;position:absolute;right:12px;top:10px;left:12px;gap:8px;align-items:center;flex-wrap:wrap;font:12px/1.4 ui-monospace,Menlo,monospace;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 8px;z-index:2}
+body.dev #dev{display:flex}
+#dev #devStats{flex:1}
+#ver{color:var(--mute)}
+.tag{font-size:12px;border-radius:99px;padding:2px 8px;background:var(--chip);color:var(--mute);margin-left:auto;flex:none}
+@media (max-width:860px){
+  body{overflow:auto}
+  main{grid-template-columns:1fr;grid-template-rows:auto 1fr;height:auto;min-height:calc(100svh - 61px)}
+  #scoreWrap{height:44svh;border-bottom:1px solid var(--line)}
+  #score{padding:10px 8px 40px}
+  aside{border-left:0;height:calc(56svh - 61px);min-height:340px}
+  .legend{display:none}
+  .top .by{display:none}
+  .ib .lbl{display:none}
+}
+@media (prefers-reduced-motion:reduce){#score{scroll-behavior:auto}.status::before,body[data-mode=live] #listen::before{animation:none}}
+</style>
+</head>
+<body data-mode="idle">
+<header class="top">
+  <div><h1>Für Elise</h1></div>
+  <span class="by">Beethoven, WoO 59 · your piano coach</span>
+  <span class="sp"></span>
+  <button class="ib" id="pieces" type="button" aria-label="Pieces"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/></svg><span class="lbl">Pieces</span></button>
+  <button class="ib" id="gear" type="button" aria-label="When to stop me"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="lbl">When to stop me</span></button>
+</header>
+<main>
+  <section id="scoreWrap" aria-label="Score">
+    <div id="score"></div>
+    <div id="dev"><span id="devStats">Developer view</span><button class="btn" id="saveTake" type="button">Save last take</button><span id="ver"></span></div>
+    <div class="legend"><span><i style="background:var(--red)"></i>Mistake</span><span><i style="background:#e08a1e"></i>Missed</span><span><i style="background:#1f56c4"></i>Fixed / playing</span></div>
+  </section>
+  <aside aria-label="Coach">
+    <div id="log" aria-live="polite"></div>
+    <div id="playing" hidden><span id="playingLabel"></span><span class="sp"></span><button id="stopPlay" type="button">Stop</button></div>
+    <div class="composer">
+      <button id="listen" type="button">Listen</button>
+      <form id="form" autocomplete="off">
+        <input id="input" placeholder="Ask your coach…" aria-label="Message your coach" enterkeyhint="send">
+        <button class="round" id="dictate" type="button" hidden aria-pressed="false" aria-label="Speak"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+        <button class="round" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
+      </form>
+      <button class="round" id="upload" type="button" aria-label="Upload a recording" title="Upload a recording"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4M7 9l5-5 5 5M5 20h14"/></svg></button>
+    </div>
+    <input type="file" id="file" accept="audio/*,video/*" hidden>
+  </aside>
+</main>
+
+<dialog id="settings"><div class="dlg">
+  <h2>When should I stop you?</h2>
+  <p>Big mistakes stop you mid-piece. Everything else waits for the end.</p>
+  <div class="seg" id="level"><button type="button" data-v="strict">Strict</button><button type="button" data-v="balanced">Balanced</button><button type="button" data-v="flow">Let me play</button></div>
+  <p id="levelNote"></p>
+  <div id="cats"></div>
+  <div id="aiRow">
+    <div class="row"><label for="apiKey">Anthropic API key <span class="hint">for the chat; stays in this browser</span></label></div>
+    <input id="apiKey" type="password" autocomplete="off" placeholder="sk-ant-…" class="field">
+    <div class="row"><label for="model">Claude model</label><select id="model" class="field sm"><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5 (faster)</option><option value="claude-opus-5-5">Opus 5.5</option></select></div>
+  </div>
+  <div class="row"><label for="devToggle">Developer view <span class="hint">timing, and save takes to send back</span></label><input type="checkbox" id="devToggle"></div>
+  <div class="row" id="speakRow" hidden><label for="speak">Read my messages out loud</label><input type="checkbox" id="speak"></div>
+  <div class="foot"><button class="btn primary" id="closeSettings" type="button">Done</button></div>
+</div></dialog>
+
+<dialog id="piecesDlg"><div class="dlg">
+  <h2>Your pieces</h2>
+  <div class="piece"><div><b>Für Elise</b><br><span style="color:var(--mute);font-size:14px">Beethoven, WoO 59 · full piece, 103 bars</span></div><span class="tag">Ready</span></div>
+  <div class="piece off"><div><b>Add a piece from a photo</b><br><span style="color:var(--mute);font-size:14px">Snap your sheet music and I'll read it into a score I can follow.</span></div><span class="tag">Coming next</span></div>
+  <p>This trial covers Für Elise only, so the feedback can be checked against a verified score (Breitkopf &amp; Härtel 1888 edition, engraved by the Mutopia Project).</p>
+  <div class="foot"><button class="btn primary" id="closePieces" type="button">Close</button></div>
+</div></dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

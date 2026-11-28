@@ -1,0 +1,721 @@
+// Piano coach app: listens, follows Für Elise, explains mistakes, loops phrases, and talks with the student.
+import { BasicPitch, outputToNotesPoly, addPitchBendsToNoteEvents, noteFramesToTime } from '@spotify/basic-pitch';
+import * as tf from '@tensorflow/tfjs';
+import { LiveListener, warmUp, encodeWav } from './live.mjs';
+import { pickLiveStop, liveBreakdown } from './engine.mjs';
+import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, TYPES, CATS, LEVELS, noteName } from './engine.mjs';
+
+const $ = (s, r = document) => r.querySelector(s);
+const SR = 22050;
+const VERSION = '0.3.0';
+const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
+
+// ---------- persistence (this device only) ----------
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('fe.' + k); return v ? JSON.parse(v) : d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('fe.' + k, JSON.stringify(v)); } catch {} },
+};
+app.settings = store.get('settings', { level: 'balanced', overrides: {}, speak: false });
+
+// ---------- score ----------
+async function loadScore() {
+  const [js, svg] = await Promise.all([fetch('score.json').then((r) => r.json()), fetch('score.svg').then((r) => r.text())]);
+  app.S = prepScore(js);
+  const box = $('#score');
+  box.innerHTML = svg; // our own file, rendered by LilyPond
+  app.svg = $('#scoreSvg');
+  const ns = 'http://www.w3.org/2000/svg';
+  app.layer = document.createElementNS(ns, 'g'); app.layer.id = 'marks';
+  app.under = document.createElementNS(ns, 'g'); app.under.id = 'under';
+  app.svg.insertBefore(app.under, app.svg.firstChild);
+  app.svg.appendChild(app.layer);
+  // notehead positions per display bar -> bar boxes grouped into systems
+  const pos = {};
+  for (const g of app.svg.querySelectorAll('.nh')) {
+    const tr = g.firstElementChild.getAttribute('transform').match(/translate\(([-\d.]+),([-\d.]+)\)/);
+    pos[g.id.slice(1)] = [+tr[1], +tr[2]];
+  }
+  app.pos = pos;
+  const bars = {};
+  for (const e of app.S.ev) {
+    const p = pos[e.k]; if (!p) continue;
+    const b = (bars[e.bar] ||= { x0: 1e9, x1: -1e9, y0: 1e9, y1: -1e9 });
+    b.x0 = Math.min(b.x0, p[0]); b.x1 = Math.max(b.x1, p[0]); b.y0 = Math.min(b.y0, p[1]); b.y1 = Math.max(b.y1, p[1]);
+  }
+  // systems: bars whose y ranges overlap
+  const list = Object.entries(bars).map(([n, b]) => ((b.n = +n), b)).sort((a, b) => a.y0 - b.y0);
+  const systems = [];
+  for (const b of list) {
+    const s = systems.find((s) => b.y0 < s.y1 + 2 && b.y1 > s.y0 - 2);
+    if (s) { s.y0 = Math.min(s.y0, b.y0); s.y1 = Math.max(s.y1, b.y1); s.bars.push(b); } else systems.push({ y0: b.y0, y1: b.y1, bars: [b] });
+  }
+  for (const s of systems) for (const b of s.bars) { b.sy0 = s.y0 - 5; b.sy1 = s.y1 + 4; }
+  app.bars = bars;
+}
+
+function clearMarks() { app.layer.replaceChildren(); app.under.replaceChildren(); app.svg.querySelectorAll('.nh').forEach((g) => g.removeAttribute('data-s')); }
+function svgEl(tag, attrs, parent) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  (parent || app.layer).appendChild(el); return el;
+}
+const SHORT = { wrong_note: (m) => noteName(m.played[0]).replace(/\d+$/, '') + '?', misread: (m) => noteName(m.played[0]).replace(/\d+$/, '') + ' again', missed_accidental: () => '♯!', carried_accidental: () => '♮!',
+  octave: () => '8ve', position_shift: () => 'shift', stutter: () => '×2', repeated_fragment: () => 'again', restart: () => 'restart', lost_place: () => 'lost', hesitation: () => 'pause',
+  breakdown: () => 'stop', rushed: () => 'rushing', dragged: () => 'dragging', uneven: () => 'even!', rhythm: () => 'dotted', hands_apart: () => 'together', missed_note: () => 'missed',
+  dropped_chord_tone: () => 'chord', added_note: () => 'extra', hand_dropout: () => 'LH?', smudge: () => 'smudge', accent: () => 'bump', voicing: () => 'melody', self_corrected: () => 'fixed', skipped_repeat: () => 'repeat' };
+
+function markTake(take, focus) {
+  clearMarks();
+  if (!take) return;
+  for (const m of take.mistakes) {
+    const on = focus && focus.id === m.id;
+    if ((m.conf < 0.6 && !on) || m.type === 'skipped_repeat') continue;
+    const keys = m.keys.length ? m.keys.slice(0, 6) : [];
+    let anchor = null;
+    for (const k of keys) {
+      const p = app.pos[k]; if (!p) continue;
+      anchor ||= p;
+      const g = $('#n' + k, app.svg); if (g) g.setAttribute('data-s', m.type === 'self_corrected' ? 'ok' : m.type === 'missed_note' || m.type === 'dropped_chord_tone' || m.type === 'hand_dropout' ? 'miss' : 'bad');
+      svgEl('ellipse', { cx: p[0] + 0.6, cy: p[1], rx: 1.25, ry: 1.0, class: 'ring' + (m.type === 'self_corrected' ? ' ok' : '') + (on ? ' focus' : '') });
+    }
+    if (!anchor && app.bars[m.bar]) { const b = app.bars[m.bar]; anchor = [b.x0, b.sy0 + 4]; }
+    if (!anchor) continue;
+    const t = svgEl('text', { x: anchor[0] - 0.5, y: Math.max(2.5, (app.bars[m.bar]?.sy0 ?? anchor[1] - 6) + 1.4), class: 'pencil' + (m.type === 'self_corrected' ? ' ok' : '') + (on ? ' focus' : '') });
+    t.textContent = (SHORT[m.type] || (() => '!'))(m);
+  }
+  if (focus) showBar(focus.bar, true);
+}
+
+function showBar(bar, scroll = true, cls = 'barhi') {
+  app.under.querySelectorAll('.' + cls).forEach((r) => r.remove());
+  const b = app.bars[bar]; if (!b) return;
+  svgEl('rect', { x: b.x0 - 2.2, y: b.sy0, width: b.x1 - b.x0 + 5, height: b.sy1 - b.sy0, rx: 1, class: cls }, app.under);
+  if (scroll) {
+    const box = $('#score'), r = app.svg.getBoundingClientRect(), scale = r.width / app.svg.viewBox.baseVal.width;
+    const y = b.sy0 * scale + app.svg.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop;
+    box.scrollTo({ top: Math.max(0, y - 24), behavior: 'smooth' });
+  }
+}
+
+// ---------- audio in ----------
+let bpPromise = null;
+function getBP() {
+  if (bpPromise) return bpPromise;
+  bpPromise = (async () => {
+    await loadScript('model.js');
+    const M = window.BP_MODEL;
+    const bin = Uint8Array.from(atob(M.w64), (c) => c.charCodeAt(0));
+    const model = tf.loadGraphModel(tf.io.fromMemory({ modelTopology: M.modelTopology, weightSpecs: M.weightSpecs, weightData: bin.buffer, format: M.format, generatedBy: M.generatedBy, convertedBy: M.convertedBy }));
+    await model;
+    return new BasicPitch(model);
+  })();
+  return bpPromise;
+}
+function loadScript(src) { return new Promise((res, rej) => { if (window.BP_MODEL) return res(); const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); }); }
+
+async function transcribe(audio, onPct) {
+  const bp = await getBP();
+  let peak = 0; for (let i = 0; i < audio.length; i++) peak = Math.max(peak, Math.abs(audio[i]));
+  const a = peak > 0 && peak < 0.5 ? audio.map((x) => (x / peak) * 0.7) : audio;
+  const frames = [], onsets = [], contours = [];
+  await bp.evaluateModel(a, (f, o, c) => { frames.push(...f); onsets.push(...o); contours.push(...c); }, (p) => onPct && onPct(p));
+  const notes = noteFramesToTime(addPitchBendsToNoteEvents(contours, outputToNotesPoly(frames, onsets, 0.5, 0.3, 5, true, null, null, true, 11)));
+  return notes.map((n) => ({ on: n.startTimeSeconds, off: n.startTimeSeconds + n.durationSeconds, p: n.pitchMidi, v: n.amplitude })).sort((x, y) => x.on - y.on);
+}
+
+async function decodeFile(file) {
+  const ab = await file.arrayBuffer();
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  const ctx = new Ctx();
+  const buf = await new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej));
+  ctx.close?.();
+  const len = Math.ceil(buf.duration * SR);
+  const off = new OfflineAudioContext(1, len, SR);
+  const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start();
+  return (await off.startRendering()).getChannelData(0);
+}
+
+// ---------- taking a recording (upload / phone recorder) ----------
+async function handleFile(file, phrase) {
+  if (!file) return;
+  if (app.busy) return;
+  app.busy = true; setMode('working');
+  const msg = coach('', { status: 'Listening to your recording…' });
+  try {
+    const audio = await decodeFile(file);
+    if (audio.length < SR * 1.5) throw new Error('short');
+    setStatus(msg, 'Hearing the notes… 0%');
+    const notes = await transcribe(audio, (p) => setStatus(msg, `Hearing the notes… ${Math.round(p * 100)}%`));
+    measureLevels(audio, SR, notes);
+    setStatus(msg, 'Following along in the score…');
+    await new Promise((r) => setTimeout(r, 30));
+    const take = runAnalysis(notes, audio, 'recording', phrase);
+    msg.remove();
+    await reportTake(take, { live: false });
+  } catch (e) {
+    console.error(e);
+    msg.remove();
+    coach(e.message === 'short' ? "That recording is too short for me to follow. Record at least a phrase (10 seconds or so)." : "I couldn't read that file. Try a video or voice memo recorded on your phone (MP4, M4A, MOV, WAV or MP3).");
+  } finally { app.busy = false; setMode('idle'); }
+}
+
+function runAnalysis(notes, audio, kind, phrase) {
+  const hist = store.get('ctx', {});
+  const r = analyze(app.S, notes, hist);
+  const take = { ...r, notes, audio, kind, at: Date.now(), phrase, id: app.takes.length + 1 };
+  // remember wrong notes in context, so a repeat next session counts as "learned wrong"
+  for (const k of Object.keys(r.ctxHistory || {})) hist[k] = (hist[k] || 0) + 1;
+  store.set('ctx', hist);
+  const sessions = store.get('sessions', []);
+  sessions.push({ at: take.at, kind, from: r.coverage?.fromBar, to: r.coverage?.toBar, n: r.mistakes.filter((m) => m.conf >= 0.6).length, top: (r.priorities || []).map((p) => p.label) });
+  store.set('sessions', sessions.slice(-30));
+  app.takes.push(take); app.take = take;
+  markTake(take);
+  return take;
+}
+
+// ---------- live listening ----------
+let live = null;
+const sessOcc = {}; // wrong-note contexts heard this session: ctx -> Set(ubar)
+function liveHistory() {
+  const stored = store.get('ctx', {});
+  const h = {};
+  for (const [k, n] of Object.entries(stored)) h[k] = { n, ubars: [] };
+  for (const [k, set] of Object.entries(sessOcc)) (h[k] ||= { n: 0, ubars: [] }).ubars = [...set];
+  return h;
+}
+async function startLive(phrase) {
+  if (live?.on || app.busy) return;
+  let L;
+  try {
+    const bp = await getBP();
+    L = new LiveListener(await bp.model, {});
+    await L.start();
+  } catch (e) {
+    console.error(e);
+    app.liveOK = false; document.body.classList.add('nolive'); setMode('idle');
+    coach(e?.name === 'NotAllowedError' ? "I need microphone access to listen. Allow it in your browser's site settings, then tap Listen again. Or record yourself and upload the file." : "I couldn't start the microphone here. Record yourself with your phone's camera or voice recorder and send me the file instead.", { actions: [{ label: 'Record or upload', fn: () => $('#file').click(), primary: true }] });
+    return;
+  }
+  live = L;
+  Object.assign(live, { phrase, stopped: new Set(), lastAnalysis: null, analysing: false, began: null, stopInfo: null });
+  live.onNotes = (fresh, T) => { if (live.began == null) live.began = fresh[0].on; liveCheck(T); };
+  live.onTick = (T) => { liveSilence(T); devTick(); };
+  setMode('live');
+  coach(phrase ? `Go ahead: bars ${phrase.fromBar}–${phrase.toBar}. I'm listening.` : "I'm listening. Start whenever you're ready, from anywhere in the piece.", { quiet: true });
+}
+
+// run the analysis on the last few seconds each time new notes arrive; stop for egregious mistakes
+function liveCheck(T) {
+  if (!live?.on || live.analysing) return;
+  live.analysing = true;
+  const ta = performance.now();
+  try {
+    const recent = live.notes.filter((n) => n.on > T - 14);
+    if (recent.length < 4) return;
+    const r = analyze(app.S, recent, liveHistory());
+    live.lastAnalysis = r; live.analyseMs = performance.now() - ta;
+    for (const m of r.mistakes) if (m.ctx) (sessOcc[m.ctx] ||= new Set()).add(m.ubar);
+    const lastOn = recent[recent.length - 1].on;
+    const stopper = pickLiveStop(r, T, lastOn, app.settings, live);
+    if (live.phrase && r.coverage && r.coverage.toU >= live.phrase.endU) live.phraseDoneAt ||= T;
+    if (stopper) { live.stopInfo = { m: stopper, heardAt: T, delay: T - stopper.t }; stopLive('stop', stopper); }
+  } catch (e) { console.error(e); } finally { if (live) live.analysing = false; }
+}
+function liveSilence(T) {
+  if (!live?.on || !live.notes.length) return;
+  const lastOn = live.notes[live.notes.length - 1].on;
+  const gap = T - lastOn;
+  if (live.phraseDoneAt && gap > 1.0) { stopLive('phrase'); return; }
+  const r = live.lastAnalysis;
+  const atEnd = r?.coverage && r.coverage.toU >= app.S.groups[app.S.groups.length - 1].ubar - 1;
+  // stopped mid-piece right after trouble: say so right away instead of waiting for the next note
+  const bar = !atEnd && !live.stopped.has('breakdown') ? liveBreakdown(r, T, lastOn, live.notes.length) : null;
+  if (bar) {
+    const m = { id: -1, type: 'breakdown', cat: 'flow', label: TYPES.breakdown.label, sev: TYPES.breakdown.sev, conf: 0.85, bar, ubar: r.coverage.toU, t: lastOn, keys: [], played: [], text: `You stopped in bar ${bar}. Take it from two bars earlier, slowly, and keep going through the spot.` };
+    if (shouldStop(m, app.settings)) { live.stopped.add('breakdown'); live.stopInfo = { m, heardAt: T, delay: gap }; stopLive('stop', m); return; }
+  }
+  if (gap > 4.5) stopLive('silence');
+}
+
+async function stopLive(reason, stopper) {
+  if (!live?.on) return;
+  const L = live;
+  setMode('working');
+  const { audio, notes } = await L.stop();
+  live = null;
+  setMode('idle');
+  if (notes.length < 4) { coach("I didn't hear enough piano to follow. Put the device near the piano, then try again."); return; }
+  measureLevels(audio, SR, notes);
+  const take = runAnalysis(notes, audio, 'live', L.phrase);
+  take.liveStats = { ...L.stats, analyseMs: L.analyseMs, stopInfo: L.stopInfo && { type: L.stopInfo.m.type, bar: L.stopInfo.m.bar, delay: L.stopInfo.delay } };
+  devTick(take);
+  if (reason === 'stop' && stopper) {
+    const m = take.mistakes.find((x) => x.type === stopper.type && x.bar === stopper.bar) || stopper;
+    markTake(take, m);
+    interruptCard(m, take, L.stopInfo);
+    say(`Let's stop there. ${m.text}`);
+  } else if (reason === 'phrase' && L.phrase) {
+    const W = L.phrase;
+    const inW = take.mistakes.filter((m) => m.conf >= 0.6 && m.sev >= 0.3 && m.ubar >= W.startU && m.ubar <= W.endU);
+    if (!inW.length) coach(`Bars ${W.fromBar}–${W.toBar} were clean that time. Do it twice more in a row, then try it at full speed.`, { actions: [{ label: 'Again', primary: true, fn: () => startLive(W) }, { label: 'Play the whole piece', fn: () => startLive() }] });
+    else { markTake(take, inW[0]); coach(`Not yet: ${inW[0].text}`, { actions: [...phraseActions(inW[0])] }); }
+  } else await reportTake(take, { live: true });
+}
+
+// ---------- playback (phrase loops) ----------
+let audioOut = null, playing = null;
+function outCtx() { const Ctx = window.AudioContext || window.webkitAudioContext; audioOut ||= new Ctx(); audioOut.resume?.(); return audioOut; }
+function pianoNote(ctx, dest, p, t, dur, vel) {
+  const f = 440 * 2 ** ((p - 69) / 12);
+  const g = ctx.createGain(), lp = ctx.createBiquadFilter();
+  lp.type = 'lowpass'; lp.frequency.setValueAtTime(Math.min(9000, f * 9), t); lp.frequency.exponentialRampToValueAtTime(Math.max(400, f * 2.5), t + 1.2);
+  const decay = Math.max(0.5, 2.6 - (p - 40) * 0.035);
+  const a = 0.18 * vel;
+  g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(a, t + 0.005);
+  g.gain.setTargetAtTime(a * 0.25, t + 0.005, decay * 0.35);
+  g.gain.setTargetAtTime(0.0001, t + Math.max(dur, 0.08), 0.12);
+  [[1, 1], [2, 0.42], [3, 0.2], [4, 0.1], [5, 0.05]].forEach(([k, amp]) => {
+    const o = ctx.createOscillator(), og = ctx.createGain();
+    o.frequency.value = f * k * (1 + 0.0004 * k * k); og.gain.value = amp;
+    o.connect(og); og.connect(lp); o.start(t); o.stop(t + dur + 1.2);
+  });
+  lp.connect(g); g.connect(dest);
+}
+function stopPlayback() { if (playing) { playing.cancel = true; playing.timers.forEach(clearTimeout); playing.gain.gain.setTargetAtTime(0, outCtx().currentTime, 0.03); playing = null; } setPlayUI(null); app.svg?.querySelectorAll('.nh.sound').forEach((g) => g.classList.remove('sound')); }
+
+async function playPhrase(ubar, mode = 'slow', opts = {}) {
+  stopPlayback();
+  const W = loopWindow(app.S, ubar);
+  const ctx = outCtx();
+  const gain = ctx.createGain(); gain.gain.value = 1; gain.connect(ctx.destination);
+  const spw = app.take?.spw || app.S.score.nominalWholeSec;
+  const pct = opts.pct ?? (mode === 'slow' ? 0.6 : 1);
+  const repeats = opts.repeats ?? (mode === 'slow' ? 3 : 1);
+  const P = (playing = { cancel: false, timers: [], gain });
+  const seqCorrect = W.ev.map((e) => ({ t: (e.t - W.ts) * spw / pct, p: e.p, d: Math.max(0.1, e.d * spw / pct), v: e.h === 0 ? 0.9 : 0.6, k: e.k }));
+  let seqStudent = null;
+  if (mode === 'compare' && app.take) {
+    const gs = new Set(app.S.groups.filter((g) => g.ubar >= W.startU && g.ubar <= W.endU).map((g) => g.gi));
+    const steps = app.take.path.filter((s) => gs.has(s.sg));
+    if (steps.length) {
+      const ns = steps.flatMap((s) => app.take.P[s.pg].notes).filter((n) => !n.ghost);
+      const t0 = ns[0]?.on ?? 0;
+      seqStudent = ns.map((n) => ({ t: n.on - t0, p: n.p, d: Math.max(0.1, Math.min(1.5, n.off - n.on)), v: 0.8 }));
+    }
+  }
+  const label = mode === 'slow' ? `Bars ${W.fromBar}–${W.toBar} at ${Math.round(pct * 100)}% speed` : mode === 'correct' ? `Bars ${W.fromBar}–${W.toBar}, the way it's written` : `Bars ${W.fromBar}–${W.toBar}: you, then the score`;
+  setPlayUI(label);
+  showBar(W.fromBar, true);
+  const schedule = (seq, start, light) => {
+    for (const n of seq) {
+      pianoNote(ctx, gain, n.p, start + n.t, n.d, n.v);
+      if (light && n.k) {
+        const ms = (start + n.t - ctx.currentTime) * 1000;
+        P.timers.push(setTimeout(() => { const g = $('#n' + n.k, app.svg); if (g) { g.classList.add('sound'); P.timers.push(setTimeout(() => g.classList.remove('sound'), Math.max(120, n.d * 900))); } }, ms));
+        const e = app.S.ev.find((x) => x.k === n.k);
+        if (e) P.timers.push(setTimeout(() => showBar(e.bar, false, 'barplay'), ms));
+      }
+    }
+    return Math.max(...seq.map((n) => n.t + n.d));
+  };
+  let t = ctx.currentTime + 0.15;
+  if (mode === 'compare' && seqStudent) {
+    const len = schedule(seqStudent, t, false);
+    P.timers.push(setTimeout(() => setPlayUI('Now the score'), (len + 0.6) * 1000));
+    t += len + 0.9;
+  }
+  for (let r = 0; r < repeats; r++) {
+    const len = schedule(seqCorrect, t, true);
+    t += len + 0.6;
+  }
+  P.timers.push(setTimeout(() => { if (!P.cancel) { setPlayUI(null); app.under.querySelectorAll('.barplay').forEach((x) => x.remove()); } }, (t - ctx.currentTime) * 1000));
+  return W;
+}
+
+// ---------- chat UI ----------
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+function addMsg(role, text, opts = {}) {
+  const m = el('div', 'msg ' + role);
+  const b = el('div', 'bubble'); if (text) b.textContent = text; m.appendChild(b);
+  if (opts.status) { const s = el('div', 'status', opts.status); m.appendChild(s); m._status = s; }
+  if (opts.actions) m.appendChild(actionsRow(opts.actions));
+  $('#log').appendChild(m); m.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  m._bubble = b;
+  return m;
+}
+function coach(text, opts = {}) {
+  const m = addMsg('coach', text, opts);
+  if (text) app.chat.push({ role: 'assistant', content: text });
+  if (text && !opts.quiet) say(text);
+  return m;
+}
+function setStatus(m, t) { if (m._status) m._status.textContent = t; }
+function actionsRow(actions) {
+  const r = el('div', 'actions');
+  for (const a of actions) { const b = el('button', a.primary ? 'btn primary' : 'btn', a.label); b.type = 'button'; b.onclick = a.fn; r.appendChild(b); }
+  return r;
+}
+function phraseActions(m) {
+  return [
+    { label: 'Hear it slower', fn: () => playPhrase(m.ubar, 'slow') },
+    { label: 'Hear it right', fn: () => playPhrase(m.ubar, 'correct') },
+    ...(app.take?.path ? [{ label: 'You vs. score', fn: () => playPhrase(m.ubar, 'compare') }] : []),
+    { label: 'Try this phrase', primary: true, fn: () => tryPhrase(m.ubar) },
+  ];
+}
+function tryPhrase(ubar) {
+  const W = loopWindow(app.S, ubar);
+  stopPlayback();
+  if (app.liveOK === false) {
+    coach(`Record just bars ${W.fromBar}–${W.toBar} and send it. I'll check only that phrase.`, { actions: [{ label: 'Record or upload', primary: true, fn: () => { app.pendingPhrase = W; $('#file').click(); } }], quiet: true });
+  } else startLive(W);
+}
+
+function interruptCard(m, take, info) {
+  const box = addMsg('coach stop', '');
+  box._bubble.replaceChildren();
+  box._bubble.appendChild(el('div', 'kicker', `Stopped at bar ${m.bar}` + (info && app.dev ? ` · ${info.delay.toFixed(2)} s after the mistake` : '')));
+  box._bubble.appendChild(el('div', 'big', m.label));
+  box._bubble.appendChild(el('p', '', m.text));
+  box.appendChild(actionsRow([...phraseActions(m), { label: 'Keep going', fn: () => startLive() }]));
+  app.chat.push({ role: 'assistant', content: `[Stopped the student at bar ${m.bar}: ${m.text}]` });
+}
+
+function stillUnsure(take) { return take.mistakes.filter((m) => m.conf >= 0.45 && m.conf < 0.6); }
+
+async function reportTake(take, { live }) {
+  const cov = take.coverage;
+  if (!cov) { coach("I couldn't match what I heard to Für Elise. Is the piano close to the microphone? Try again a little closer."); return; }
+  const confident = take.mistakes.filter((m) => m.conf >= 0.6);
+  const pri = take.priorities;
+  const card = addMsg('coach report', '');
+  const b = card._bubble; b.replaceChildren();
+  b.appendChild(el('div', 'kicker', `Take ${take.id} · bars ${cov.fromBar}–${cov.toBar} · ${Math.round(cov.endT - cov.startT)}s`));
+  const summary = el('p', 'lead', 'Thinking about how to put this…'); b.appendChild(summary);
+  // would-have-stopped (recording mode)
+  const stops = take.mistakes.filter((m) => shouldStop(m, app.settings));
+  if (!live && stops.length) {
+    const s = stops[0];
+    const w = el('div', 'wouldstop');
+    w.appendChild(el('strong', '', `Live, I'd have stopped you at bar ${s.bar}. `));
+    w.appendChild(document.createTextNode(s.text));
+    b.appendChild(w);
+  }
+  if (pri.length) {
+    b.appendChild(el('div', 'h', pri.length === 1 ? 'The one thing to fix' : `The ${pri.length} things to fix, in order`));
+    pri.forEach((p, i) => {
+      const m = p.items[0];
+      const item = el('div', 'pri');
+      const head = el('button', 'prihead'); head.type = 'button';
+      head.appendChild(el('span', 'num', String(i + 1)));
+      const tx = el('span', 'pt'); tx.appendChild(el('strong', '', p.label + (p.items.length > 1 ? ` (${p.items.length}×)` : '')));
+      tx.appendChild(el('span', 'where', ` bar ${[...new Set(p.items.map((x) => x.bar))].slice(0, 4).join(', ')}`));
+      head.appendChild(tx);
+      head.onclick = () => markTake(app.take, m);
+      item.appendChild(head);
+      item.appendChild(el('p', '', m.text));
+      item.appendChild(actionsRow(phraseActions(m)));
+      b.appendChild(item);
+    });
+  }
+  const others = confident.filter((m) => !pri.some((p) => p.items.includes(m)) && m.type !== 'skipped_repeat');
+  if (others.length) b.appendChild(detailsList(`Also noticed (${others.length})`, others));
+  const unsure = stillUnsure(take);
+  if (unsure.length) b.appendChild(detailsList(`Not sure, I may have misheard (${unsure.length})`, unsure));
+  const good = goodNews(take);
+  if (good) { const g = el('div', 'good'); g.textContent = good; b.appendChild(g); }
+  card.appendChild(actionsRow([{ label: 'Play again', primary: true, fn: () => listen() }]));
+  card.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  // conversational summary from Claude (falls back to a written one)
+  const text = await coachSummary(take);
+  summary.textContent = text;
+  app.chat.push({ role: 'assistant', content: text });
+  say(text);
+}
+
+function detailsList(title, ms) {
+  const d = el('details', 'more'); d.appendChild(el('summary', '', title));
+  for (const m of ms) {
+    const row = el('button', 'mrow'); row.type = 'button';
+    row.appendChild(el('span', 'mb', 'Bar ' + m.bar)); row.appendChild(el('span', '', m.text));
+    row.onclick = () => { markTake(app.take, m); };
+    d.appendChild(row);
+  }
+  return d;
+}
+
+function goodNews(take) {
+  const bad = new Set(take.mistakes.filter((m) => m.conf >= 0.6 && m.sev >= 0.3).map((m) => m.ubar));
+  let best = [0, 0], cur = 0, start = null;
+  for (let u = take.coverage.fromU; u <= take.coverage.toU; u++) {
+    if (!bad.has(u)) { if (cur === 0) start = u; cur++; if (cur > best[0]) best = [cur, start]; } else cur = 0;
+  }
+  const bar = (u) => app.S.groups.find((g) => g.ubar === u)?.bar;
+  const fixed = take.mistakes.filter((m) => m.type === 'self_corrected').length;
+  const pct = Math.round((take.matchedCount / Math.max(1, take.expectedCount)) * 100);
+  const parts = [];
+  if (best[0] >= 3) parts.push(`Bars ${bar(best[1])}–${bar(best[1] + best[0] - 1)} were clean.`);
+  if (pct >= 85) parts.push(`About ${pct}% of the notes matched the score.`);
+  if (fixed) parts.push(`You caught and fixed ${fixed} wrong note${fixed > 1 ? 's' : ''} on your own.`);
+  return parts.join(' ');
+}
+
+// ---------- Claude ----------
+function takeBrief(take) {
+  if (!take) return 'No take yet.';
+  const c = take.coverage;
+  const fmt = (m) => `${m.label} | bar ${m.bar} (playthrough bar ${m.ubar}) | severity ${m.sev.toFixed(2)} | confidence ${m.conf.toFixed(2)} | ${m.text}`;
+  return [
+    `Take ${take.id} (${take.kind}), bars ${c?.fromBar}-${c?.toBar}, ${Math.round((c?.endT || 0) - (c?.startT || 0))}s, tempo ${(take.spw ? (60 / (take.spw * 3 / 8)).toFixed(0) : '?')} dotted-quarter beats per minute, ${take.matchedCount}/${take.expectedCount} notes matched.`,
+    'PRIORITIES: ' + take.priorities.map((p, i) => `${i + 1}. ${p.label} x${p.items.length} at bars ${[...new Set(p.items.map((x) => x.bar))].join(',')}`).join('; '),
+    'CONFIDENT FINDINGS:\n' + take.mistakes.filter((m) => m.conf >= 0.6).slice(0, 25).map(fmt).join('\n'),
+    'UNSURE (may be transcription errors, mention only if asked):\n' + stillUnsure(take).slice(0, 10).map(fmt).join('\n'),
+    'WENT WELL: ' + goodNews(take),
+  ].join('\n');
+}
+function systemPrompt() {
+  const sessions = store.get('sessions', []).slice(-6);
+  return `You are a piano teacher coaching an intermediate classical student through Beethoven's Für Elise (WoO 59, A minor, 3/8, Poco moto; sections: A theme bars 1-22 with repeats, B section in F major from bar 23, A returns, C section over a repeated low A from about bar 59, A returns at the end). You talk with the student in a chat beside the score. The app listens to them play, transcribes the audio, aligns it to the score and reports mistakes by their core cause (e.g. a repeated note is reported as a repeat, not a wrong note; the same wrong note every time a figure returns is a note learned wrong, not a slip).
+
+How to coach:
+- Be direct and warm, like a good teacher in a lesson. Short messages: 2-5 sentences unless asked for more. Plain text, no markdown headings or bullet symbols.
+- Lead with the single most important fix and a concrete way to practice it (slow loop, hands separately, stop before the hard spot, etc). Name bar numbers.
+- Only state mistakes listed in the findings. Never invent mistakes or claim to hear things not in the data. Findings marked unsure may be the app mishearing; say so if you mention them.
+- The app cannot hear pedaling, fingering, posture, or hand tension. If asked, say so and suggest what to check themselves.
+- Bar numbers follow the printed score (first full bar = bar 1). "Playthrough bar" counts bars including repeats; use it only for tools.
+- You can use the tools to play a phrase slowly, play it the right way, compare their playing to the score, highlight a bar, or change when the app interrupts them. Use a tool when the student asks for one of these or when it clearly helps.
+
+Student settings: interrupt level "${app.settings.level}" (strict stops for most mistakes, balanced for serious ones, flow only for breakdowns or getting lost); per-category overrides: ${JSON.stringify(app.settings.overrides)}.
+Recent sessions on this device: ${JSON.stringify(sessions)}
+
+Latest take:
+${takeBrief(app.take)}`;
+}
+const tools = [
+  { name: 'play_phrase', description: 'Play a 4-bar phrase around a bar through the speaker, highlighting notes in the score. mode: slow (loops 3 times at reduced speed), correct (once at the student\'s tempo, as written), compare (the student\'s own playing of that phrase, then the score).',
+    inputSchema: { type: 'object', properties: { playthrough_bar: { type: 'integer', description: 'playthrough bar (counting repeats) from the findings, or a printed bar number if no take' }, mode: { type: 'string', enum: ['slow', 'correct', 'compare'] }, speed_percent: { type: 'integer', minimum: 30, maximum: 120 } }, required: ['playthrough_bar', 'mode'] },
+    execute: async ({ playthrough_bar, mode, speed_percent }) => { const W = await playPhrase(playthrough_bar, mode, speed_percent ? { pct: speed_percent / 100 } : {}); return `Playing bars ${W.fromBar}-${W.toBar} (${mode}).`; } },
+  { name: 'show_bar', description: 'Scroll the score to a printed bar number and highlight it.', inputSchema: { type: 'object', properties: { bar: { type: 'integer' } }, required: ['bar'] },
+    execute: async ({ bar }) => { showBar(bar); return `Showing bar ${bar}.`; } },
+  { name: 'set_interrupts', description: 'Change when the app stops the student mid-piece. level: strict | balanced | flow. overrides: per category (pitch, missing, repeat, flow, rhythm, touch) one of always | never | auto.',
+    inputSchema: { type: 'object', properties: { level: { type: 'string', enum: ['strict', 'balanced', 'flow'] }, overrides: { type: 'object', additionalProperties: { type: 'string', enum: ['always', 'never', 'auto'] } } } },
+    execute: async ({ level, overrides }) => { if (level) app.settings.level = level; if (overrides) Object.assign(app.settings.overrides, overrides); saveSettings(); renderSettings(); return 'Settings updated: ' + JSON.stringify(app.settings); } },
+];
+
+// One way to ask Claude, whichever access this copy has: the artifact's built-in Claude,
+// or the Anthropic API with the owner's key (kept in this browser only).
+function aiAvailable() { return !!app.sample || !!app.settings.apiKey; }
+async function askClaude(system, messages, { tools: tl = [], onText } = {}) {
+  if (app.sample) {
+    const merged = [{ role: 'user', content: system + '\n\nConversation follows. Reply as the teacher.' }, { role: 'assistant', content: 'Understood.' }, ...messages];
+    const out = [];
+    for (const x of merged) { const l = out[out.length - 1]; if (l && l.role === x.role) l.content += '\n' + x.content; else out.push({ ...x }); }
+    const r = await app.sample(out, { tools: tl, cache: false, onText });
+    return (r.text || '').trim();
+  }
+  if (!app.settings.apiKey) throw { code: 'no_ai' };
+  const msgs = [];
+  for (const x of messages) { const l = msgs[msgs.length - 1]; if (l && l.role === x.role && typeof l.content === 'string') l.content += '\n' + x.content; else msgs.push({ ...x }); }
+  if (msgs[0]?.role !== 'user') msgs.unshift({ role: 'user', content: '(session start)' });
+  for (let turn = 0; turn < 5; turn++) {
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-api-key': app.settings.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
+      body: JSON.stringify({ model: app.settings.model || 'claude-sonnet-5-5', max_tokens: 700, system, messages: msgs,
+        tools: tl.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) }),
+    });
+    if (!res.ok) { const e = await res.json().catch(() => ({})); throw { code: res.status === 401 ? 'bad_key' : res.status === 429 ? 'rate_limited' : 'api', message: e?.error?.message || res.statusText }; }
+    const data = await res.json();
+    const text = data.content.filter((c) => c.type === 'text').map((c) => c.text).join('').trim();
+    if (text) onText?.({ text });
+    if (data.stop_reason !== 'tool_use') return text;
+    msgs.push({ role: 'assistant', content: data.content });
+    const results = [];
+    for (const c of data.content.filter((c) => c.type === 'tool_use')) {
+      const t = tl.find((t) => t.name === c.name);
+      let out; try { out = t ? await t.execute(c.input) : 'unknown tool'; } catch (e) { out = 'error: ' + (e.message || e); }
+      results.push({ type: 'tool_result', tool_use_id: c.id, content: String(out) });
+    }
+    msgs.push({ role: 'user', content: results });
+  }
+  return '';
+}
+
+async function coachSummary(take) {
+  const fallback = writtenSummary(take);
+  if (!aiAvailable()) return fallback;
+  try {
+    const t = await askClaude(systemPrompt(), [{ role: 'user', content: `[The student just finished take ${take.id}${take.kind === 'live' ? ' while you listened live' : ' from a recording'}. Write your reaction: what went well in one clause, then the most important fix and exactly how to practice it. 2-4 sentences. The detailed list is shown below your message, so don't repeat it all.]` }]);
+    return t || fallback;
+  } catch (e) { aiError(e); return fallback; }
+}
+function aiError(e) {
+  console.error(e);
+  if (e?.code === 'not_granted') app.sample = null;
+  if (e?.code === 'bad_key') coach('That Anthropic API key was rejected. Check it in settings.', { quiet: true });
+}
+function writtenSummary(take) {
+  const p = take.priorities[0];
+  if (!p) return `That was clean as far as I can hear. ${goodNews(take)} Next, try it again a touch faster, or move on to the next section.`;
+  const m = p.items[0];
+  const tip = { misread: 'Look at the score for that note, say its name out loud, then play the figure slowly three times correctly before going back to tempo.',
+    position_shift: 'Check where your hand lands before the passage. Play just the first note of each group, hands separately, then fill in.',
+    lost_place: 'Practice the transition into that spot, starting two bars earlier, until you can play through it without looking away from the score.',
+    breakdown: 'Start two bars before the spot, slowly, and stop before you would have stopped. Then add one note at a time.',
+    restart: 'Start a bar earlier and play through the spot slowly, without going back, even if a note goes wrong.',
+    hesitation: 'Loop the bar before and the bar after slowly, so the hand already knows where it goes next.',
+    missed_accidental: 'Circle the accidental in your score and play the bar slowly, naming that note as you play it.',
+    rhythm: 'Count it out loud in sixteenths, "1-e-and-a", and hold the dotted note through three of them.',
+    rushed: 'Practice those bars with a metronome a little slower than your tempo, then match the speed of the bars around them.',
+  }[m.type] || 'Loop that phrase slowly with the button below until it is right three times in a row.';
+  return `${goodNews(take) ? goodNews(take).split('.')[0] + '. ' : ''}The main thing is bar ${m.bar}: ${m.label.toLowerCase()}. ${tip}`;
+}
+
+async function sendChat(text) {
+  if (!text.trim()) return;
+  addMsg('student', text);
+  app.chat.push({ role: 'user', content: text });
+  if (!aiAvailable()) { coach(offlineReply(text)); return; }
+  const m = addMsg('coach', '');
+  m._bubble.classList.add('typing');
+  try {
+    const out = await askClaude(systemPrompt(), app.chat.slice(-16), { tools, onText: ({ text }) => { m._bubble.classList.remove('typing'); m._bubble.textContent = text; } });
+    m._bubble.classList.remove('typing'); m._bubble.textContent = out || 'Done.';
+    app.chat.push({ role: 'assistant', content: out || 'Done.' });
+    say(out);
+  } catch (e) {
+    m._bubble.classList.remove('typing');
+    aiError(e);
+    m._bubble.textContent = e?.code === 'rate_limited' ? 'Give me a moment, then ask again.' : offlineReply(text);
+  }
+}
+function offlineReply(text) {
+  const t = text.toLowerCase();
+  const m = app.take?.priorities[0]?.items[0];
+  const bar = +(t.match(/bar\s*(\d+)/)?.[1] || 0);
+  if (/slow|loop/.test(t) && (bar || m)) { const u = bar ? app.S.groups.find((g) => g.bar === bar)?.ubar : m.ubar; playPhrase(u, 'slow'); return 'Here it is slowly, three times. Follow the highlighted notes.'; }
+  if (/(right|correct|how should)/.test(t) && (bar || m)) { const u = bar ? app.S.groups.find((g) => g.bar === bar)?.ubar : m.ubar; playPhrase(u, 'correct'); return 'This is how it goes as written.'; }
+  if (/strict/.test(t)) { app.settings.level = 'strict'; saveSettings(); renderSettings(); return "Done. I'll stop you for most mistakes now."; }
+  if (/(flow|don.?t stop|let me play)/.test(t)) { app.settings.level = 'flow'; saveSettings(); renderSettings(); return "Done. I'll only stop you if you break down or lose your place."; }
+  if (/pedal|finger|posture|tension/.test(t)) return "I can't hear pedaling or see your hands yet, so I can't judge that. Watch for blur when the harmony changes (pedal) and keep your wrist loose in the sixteenths.";
+  if (m) return `Start with bar ${m.bar}: ${m.text} Use the buttons on my last report to loop it slowly or hear it played right.`;
+  return 'Play the piece (or any section) and I\'ll tell you what I hear. Tap Listen to start.';
+}
+
+// ---------- speech ----------
+function say(text) { if (!app.settings.speak || !app.tts || !text) return; app.tts.speak(text.slice(0, 1900)).catch(() => {}); }
+
+// ---------- settings ----------
+function saveSettings() { store.set('settings', app.settings); }
+function renderSettings() {
+  for (const b of document.querySelectorAll('#level button')) b.setAttribute('aria-pressed', String(b.dataset.v === app.settings.level));
+  const box = $('#cats'); box.replaceChildren();
+  for (const [k, name] of Object.entries(CATS)) {
+    const row = el('label', 'cat'); row.appendChild(el('span', '', name));
+    const s = el('select'); s.id = 'cat-' + k;
+    for (const [v, t] of [['auto', 'Use level'], ['always', 'Always stop me'], ['never', 'Never stop me']]) { const o = el('option', '', t); o.value = v; if ((app.settings.overrides[k] || 'auto') === v) o.selected = true; s.appendChild(o); }
+    s.onchange = () => { app.settings.overrides[k] = s.value; saveSettings(); };
+    row.appendChild(s); box.appendChild(row);
+  }
+  $('#speak').checked = !!app.settings.speak;
+  $('#apiKey').value = app.settings.apiKey || '';
+  $('#model').value = app.settings.model || 'claude-sonnet-5-5';
+  $('#devToggle').checked = !!app.dev;
+  $('#aiRow').hidden = !!app.sample;
+  $('#levelNote').textContent = { strict: 'Stops you for wrong notes, missed accidentals, restarts and rhythm slips.', balanced: 'Stops you for notes learned wrong, hand shifts, lost places and breakdowns. Everything else waits for the end.', flow: 'Only stops you if you break down or get lost. Everything else waits for the end.' }[app.settings.level];
+}
+
+// ---------- modes ----------
+function setMode(m) {
+  document.body.dataset.mode = m;
+  const b = $('#listen');
+  b.textContent = m === 'live' ? 'Stop' : m === 'working' ? 'Working…' : app.liveOK === false ? 'Record' : 'Listen';
+  b.disabled = m === 'working';
+}
+function setPlayUI(label) { const p = $('#playing'); if (label) { p.hidden = false; $('#playingLabel').textContent = label; } else p.hidden = true; }
+function listen() {
+  if (live?.on) { stopLive('user'); return; }
+  if (app.liveOK === false) { $('#file').click(); return; }
+  startLive();
+}
+
+// ---------- developer view: timing, and saving takes to send back for debugging ----------
+function devTick(take) {
+  if (!app.dev) return;
+  const L = live, st = L?.stats || take?.liveStats || app.take?.liveStats;
+  const med = (a) => (a && a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : null);
+  const parts = [];
+  if (L?.on) parts.push(`Listening ${L.time.toFixed(1)} s · ${L.notes.length} notes`);
+  if (st) {
+    const inf = med(st.inferMs), lag = med(st.lagMs);
+    if (inf != null) parts.push(`model ${Math.round(inf)} ms/window`);
+    if (lag != null) parts.push(`notes reach the app ${Math.round(lag)} ms after they're played`);
+  }
+  const an = L?.analyseMs ?? take?.liveStats?.analyseMs; if (an != null) parts.push(`analysis ${Math.round(an)} ms`);
+  const si = L?.stopInfo || take?.liveStats?.stopInfo; if (si) parts.push(`last stop ${si.delay.toFixed(2)} s after the mistake (${si.m?.type || si.type}, bar ${si.m?.bar || si.bar})`);
+  parts.push(`backend ${tf.getBackend()}`);
+  $('#devStats').textContent = parts.join(' · ');
+}
+function download(blob, name) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }
+function saveTake() {
+  const t = app.take; if (!t) { coach('Play something first, then save the take.', { quiet: true }); return; }
+  const stamp = new Date(t.at).toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  download(encodeWav(t.audio), `fur-elise-take-${stamp}.wav`);
+  const strip = (m) => ({ type: m.type, bar: m.bar, ubar: m.ubar, t: m.t, sev: m.sev, conf: m.conf, text: m.text, played: m.played, keys: m.keys });
+  const json = { version: VERSION, at: t.at, kind: t.kind, ua: navigator.userAgent, settings: { ...app.settings, apiKey: undefined }, coverage: t.coverage, spw: t.spw, liveStats: t.liveStats,
+    notes: t.notes.map((n) => ({ on: +n.on.toFixed(3), off: +n.off.toFixed(3), p: n.p, v: +n.v.toFixed(3), db: n.db != null ? +n.db.toFixed(1) : null })), mistakes: t.mistakes.map(strip) };
+  setTimeout(() => download(new Blob([JSON.stringify(json, null, 1)], { type: 'application/json' }), `fur-elise-take-${stamp}.json`), 400);
+}
+
+// ---------- boot ----------
+async function boot() {
+  app.dev = /[?&#]dev\b/.test(location.href) || store.get('dev', false);
+  document.body.classList.toggle('dev', app.dev);
+  $('#ver').textContent = 'v' + VERSION;
+  await loadScore();
+  renderSettings();
+  app.liveOK = !!(navigator.mediaDevices?.getUserMedia) && !(window.self !== window.top && !document.featurePolicy?.allowsFeature?.('microphone'));
+  document.body.classList.toggle('nolive', app.liveOK === false);
+  setMode('idle');
+  $('#listen').onclick = listen;
+  $('#file').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; const ph = app.pendingPhrase; app.pendingPhrase = null; handleFile(f, ph); };
+  $('#upload').onclick = () => $('#file').click();
+  $('#form').onsubmit = (e) => { e.preventDefault(); const v = $('#input').value; $('#input').value = ''; sendChat(v); };
+  $('#stopPlay').onclick = stopPlayback;
+  $('#gear').onclick = () => $('#settings').showModal();
+  $('#closeSettings').onclick = () => $('#settings').close();
+  for (const b of document.querySelectorAll('#level button')) b.onclick = () => { app.settings.level = b.dataset.v; saveSettings(); renderSettings(); };
+  $('#speak').onchange = (e) => { app.settings.speak = e.target.checked; saveSettings(); };
+  $('#apiKey').onchange = (e) => { app.settings.apiKey = e.target.value.trim(); saveSettings(); };
+  $('#model').onchange = (e) => { app.settings.model = e.target.value; saveSettings(); };
+  $('#devToggle').onchange = (e) => { app.dev = e.target.checked; store.set('dev', app.dev); document.body.classList.toggle('dev', app.dev); devTick(); };
+  $('#saveTake').onclick = saveTake;
+  $('#pieces').onclick = () => $('#piecesDlg').showModal();
+  $('#closePieces').onclick = () => $('#piecesDlg').close();
+  $('#score').addEventListener('click', (e) => {
+    const g = e.target.closest('.nh'); if (!g) return;
+    const ev = app.S.ev.find((x) => 'n' + x.k === g.id); if (!ev) return;
+    showBar(ev.bar, false);
+    const m = app.take?.mistakes.find((x) => x.keys.includes(ev.k));
+    if (m) markTake(app.take, m);
+  });
+  const hello = app.liveOK
+    ? "Hi! I'm your piano coach for Für Elise. Tap Listen and play from anywhere in the piece. I'll follow along in the score, stop you if something big goes wrong, and save the small things for the end. You can change how strict I am with the settings button."
+    : "Hi! I'm your piano coach for Für Elise. Record yourself playing (any section, or the whole piece) with your phone's camera or voice recorder, then send it here. I'll follow along in the score, tell you what went wrong and why, and loop the tricky phrases for you. You can also just ask me questions.";
+  coach(hello, { quiet: true, actions: app.liveOK ? [] : [{ label: 'Record or upload', primary: true, fn: () => $('#file').click() }] });
+  // capabilities (window.claude may arrive a moment after load)
+  for (let i = 0; i < 50 && !window.claude?.use; i++) await new Promise((r) => setTimeout(r, 100));
+  window.claude?.use?.('sample').then((s) => { app.sample = s; document.body.classList.toggle('ai', !!s); }).catch(() => {});
+  window.claude?.use?.('tts').then((t) => { app.tts = t; $('#speakRow').hidden = !t; }).catch(() => {});
+  window.claude?.use?.('dictation').then((d) => {
+    app.dict = d; if (!d) return;
+    const b = $('#dictate'); b.hidden = false;
+    d.onFinal(({ text }) => { $('#input').value = ($('#input').value + ' ' + text).trim(); });
+    d.onPartial(({ text }) => { $('#input').placeholder = text || 'Ask your coach…'; });
+    d.onState(({ state }) => b.setAttribute('aria-pressed', String(state === 'listening')));
+    b.onclick = () => { if (b.getAttribute('aria-pressed') === 'true') d.stop().then(() => sendChat($('#input').value)).then(() => ($('#input').value = '')); else d.start().catch(() => (b.hidden = true)); };
+  }).catch(() => {});
+  getBP().then(async (bp) => { await warmUp(await bp.model); devTick(); }).catch((e) => console.error('model', e)); // compile the model before the first note
+}
+boot();
