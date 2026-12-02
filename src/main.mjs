@@ -8,7 +8,7 @@ import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, 
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.6.1';
+const VERSION = '0.6.2';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
 
@@ -433,12 +433,35 @@ function tryPhrase(ubar) {
 
 function interruptCard(m, take, info) {
   const box = addMsg('coach stop', '');
-  box._bubble.replaceChildren();
-  box._bubble.appendChild(el('div', 'kicker', `Stopped at bar ${m.bar}` + (info && app.dev ? ` · ${info.delay.toFixed(2)} s after the mistake` : '')));
-  box._bubble.appendChild(el('div', 'big', m.label));
-  box._bubble.appendChild(el('p', '', m.text));
+  const b = box._bubble; b.replaceChildren();
+  b.appendChild(el('div', 'kicker', `Stopped at bar ${m.bar}` + (info && app.dev ? ` · ${info.delay.toFixed(2)} s after the mistake` : '')));
+  b.appendChild(el('div', 'big', m.label));
+  b.appendChild(el('p', '', m.text));
   box.appendChild(actionsRow([...phraseActions(m), { label: 'Keep going', fn: () => startLive() }]));
-  app.chat.push({ role: 'assistant', content: `[Stopped the student at bar ${m.bar}: ${m.text}]` });
+  // everything else heard in this take up to the stop: other big mistakes first, then the small ones
+  const same = (x) => x.type === m.type && x.bar === m.bar;
+  const earlier = (take?.mistakes || []).filter((x) => x.conf >= 0.6 && !same(x) && x.type !== 'self_corrected' && (x.t == null || m.t == null || x.t <= m.t + 0.5));
+  const major = earlier.filter((x) => shouldStop(x, app.settings)).sort((a, c) => a.t - c.t);
+  const minor = earlier.filter((x) => !major.includes(x)).sort((a, c) => a.t - c.t);
+  const list = (title, ms, cls) => {
+    if (!ms.length) return;
+    const sec = el('div', 'before ' + cls);
+    sec.appendChild(el('div', 'h', title));
+    for (const x of ms) {
+      const row = el('button', 'mrow'); row.type = 'button';
+      row.appendChild(el('span', 'mb', 'Bar ' + x.bar)); row.appendChild(el('span', '', x.text));
+      row.onclick = () => markTake(app.take, x);
+      sec.appendChild(row);
+    }
+    b.appendChild(sec);
+  };
+  list(major.length === 1 ? 'Another big one before that' : `Other big mistakes before that (${major.length})`, major, 'major');
+  list(minor.length === 1 ? 'One smaller thing before that' : `Smaller things before that (${minor.length})`, minor, 'minor');
+  if (!major.length && !minor.length) b.appendChild(el('p', 'muted', 'Everything before that was clean.'));
+  const fixed = (take?.mistakes || []).filter((x) => x.type === 'self_corrected' && (m.t == null || x.t <= m.t)).length;
+  if (fixed) b.appendChild(el('p', 'muted', `You also caught and fixed ${fixed} wrong note${fixed > 1 ? 's' : ''} yourself.`));
+  box.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  app.chat.push({ role: 'assistant', content: `[Stopped the student at bar ${m.bar}: ${m.text}` + (earlier.length ? ` Earlier in the take: ${earlier.map((x) => `bar ${x.bar} ${x.label}`).join('; ')}.` : '') + ']' });
 }
 
 function stillUnsure(take) { return take.mistakes.filter((m) => m.conf >= 0.45 && m.conf < 0.6); }
