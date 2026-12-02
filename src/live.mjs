@@ -14,8 +14,11 @@ process(inp){const x=inp[0]&&inp[0][0];if(x){for(let k=0;k<x.length;k++){this.b[
 registerProcessor('rec',Rec);`;
 
 export class LiveListener {
-  constructor(model, { onNotes, onTick } = {}) {
-    this.model = model; this.onNotes = onNotes; this.onTick = onTick;
+  // model: Basic Pitch graph model, or null to only record. cents: how far the piano is from
+  // concert pitch (negative = flat); audio is pitch-corrected before transcription.
+  constructor(model, { onNotes, onTick, onLevel, cents = 0 } = {}) {
+    this.model = model; this.onNotes = onNotes; this.onTick = onTick; this.onLevel = onLevel;
+    this.k = 2 ** (-cents / 1200);
     this.buf = new Float32Array(SR * 900); this.len = 0;
     this.notes = []; this.on = false; this.stats = { inferMs: [], lagMs: [] };
   }
@@ -40,7 +43,7 @@ export class LiveListener {
     this.mute = this.ctx.createGain(); this.mute.gain.value = 0;
     this.src.connect(this.node); this.node.connect(this.mute); this.mute.connect(this.ctx.destination);
     this.on = true; this.t0 = performance.now();
-    this.loop();
+    if (this.model) this.loop();
   }
   push(x) {
     if (this.ratio === 1) { if (this.len + x.length <= this.buf.length) { this.buf.set(x, this.len); this.len += x.length; } }
@@ -53,6 +56,7 @@ export class LiveListener {
       this.frac = f - x.length; this.prevSample = x[x.length - 1];
     }
     this.lastPush = performance.now();
+    if (this.onLevel) { let e = 0; for (let i = 0; i < x.length; i++) e += x[i] * x[i]; this.onLevel(Math.sqrt(e / x.length)); }
   }
   async loop() {
     while (this.on) {
@@ -64,10 +68,10 @@ export class LiveListener {
   }
   async step() {
     const end = this.len; if (end < SR * 0.3) return;
-    const T = end / SR, w0 = (end - N) / SR;
+    const T = end / SR, k = this.k, M = Math.ceil(N * k), w0 = (end - M) / SR;
+    // the 2 s model window, resampled so an out-of-tune piano lands on the right keys
     const x = new Float32Array(N);
-    const from = Math.max(0, end - N);
-    x.set(this.buf.subarray(from, end), N - (end - from));
+    for (let j = 0; j < N; j++) { const pos = end - M + j * k, i = Math.floor(pos); if (i < 0) continue; const w = pos - i; x[j] = this.buf[i] * (1 - w) + (i + 1 < end ? this.buf[i + 1] : 0) * w; }
     // normalise quiet microphones so thresholds behave
     let peak = 0; for (let i = 0; i < N; i++) { const a = Math.abs(x[i]); if (a > peak) peak = a; }
     if (peak > 0.002 && peak < 0.4) { const g = Math.min(30, 0.6 / peak); for (let i = 0; i < N; i++) x[i] *= g; }
@@ -81,15 +85,15 @@ export class LiveListener {
     const raw = noteFramesToTime(outputToNotesPoly(fr[0], on[0], 0.5, 0.3, 5, true, null, null, true, 11));
     const fresh = [];
     for (const n of raw) {
-      const onT = n.startTimeSeconds + w0;
+      const onT = n.startTimeSeconds * k + w0;
       if (onT > T - LOOKAHEAD || onT < T - recent || onT < 0) continue;
       if (this.notes.some((m) => m.p === n.pitchMidi && Math.abs(m.on - onT) < 0.08)) continue;
-      const note = { on: onT, off: onT + n.durationSeconds, p: n.pitchMidi, v: n.amplitude, seenAt: T };
+      const note = { on: onT, off: onT + n.durationSeconds * k, p: n.pitchMidi, v: n.amplitude, seenAt: T };
       this.notes.push(note); fresh.push(note);
       this.stats.lagMs.push((T - onT) * 1000); if (this.stats.lagMs.length > 50) this.stats.lagMs.shift();
     }
     // keep offsets growing for notes still sounding
-    for (const n of raw) { const onT = n.startTimeSeconds + w0; const m = this.notes.find((m) => m.p === n.pitchMidi && Math.abs(m.on - onT) < 0.08); if (m) m.off = Math.max(m.off, onT + n.durationSeconds); }
+    for (const n of raw) { const onT = n.startTimeSeconds * k + w0; const m = this.notes.find((m) => m.p === n.pitchMidi && Math.abs(m.on - onT) < 0.08); if (m) m.off = Math.max(m.off, onT + n.durationSeconds * k); }
     if (fresh.length) { this.notes.sort((a, b) => a.on - b.on); this.onNotes?.(fresh, T); }
     this.onTick?.(T);
   }

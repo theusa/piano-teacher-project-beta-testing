@@ -11,9 +11,11 @@ function readWav(f){const b=fs.readFileSync(f);let o=12;let data,sr;while(o<b.le
   const w=fs.readFileSync(dir+'group1-shard1of1.bin');
   const model=tf.loadGraphModel(tf.io.fromMemory({modelTopology:mj.modelTopology,weightSpecs:mj.weightsManifest[0].weights,weightData:w.buffer.slice(w.byteOffset,w.byteOffset+w.length),format:mj.format,generatedBy:mj.generatedBy,convertedBy:mj.convertedBy}));
   const bp=new BP.BasicPitch(model);
-  const {data,sr}=readWav(wav); if(sr!==22050) throw 'sr';
+  let {data,sr}=readWav(wav); if(sr!==22050) throw 'sr';
+  const corr=+(process.argv[4]||0), k=2**(corr/1200);
+  if(corr){const n=Math.floor(data.length/k),o=new Float32Array(n);for(let j=0;j<n;j++){const x=j*k,i=Math.floor(x),w=x-i;o[j]=data[i]*(1-w)+(data[i+1]||0)*w;}data=o;}
   const frames=[],onsets=[],contours=[]; const t0=Date.now();
   await bp.evaluateModel(data,(f,o,c)=>{frames.push(...f);onsets.push(...o);contours.push(...c);},p=>{});
   console.error('inference s',(Date.now()-t0)/1000);
-  fs.writeFileSync(out,JSON.stringify({frames,onsets}));
+  fs.writeFileSync(out,JSON.stringify({frames,onsets,k}));
 })();

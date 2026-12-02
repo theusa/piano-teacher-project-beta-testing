@@ -18,7 +18,7 @@ async def main():
         for i in range(120):
             await pg.wait_for_timeout(500)
             if await pg.query_selector('.stop') or await pg.query_selector('.report'): break
-            if i%6==0: print(round(time.time()-t0,1), await pg.inner_text('#devStats'))
+            if i%6==0: print(round(time.time()-t0,1), await pg.inner_text('#devStats'), '| live bar highlights:', await pg.evaluate("document.querySelectorAll('.barlive').length"))
         print('elapsed', round(time.time()-t0,1))
         await pg.wait_for_timeout(1500)
         print('after:', await pg.inner_text('#devStats'))

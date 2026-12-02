@@ -37,6 +37,7 @@ export const TYPES = {
   voicing:          { sev: .25, cat: 'touch',   label: 'Melody buried' },
   smudge:           { sev: .20, cat: 'touch',   label: 'Caught a neighboring key' },
   accent:           { sev: .20, cat: 'touch',   label: 'Bumped note' },
+  dynamics:         { sev: .30, cat: 'touch',   label: 'Dynamic marking missed' },
   skipped_repeat:   { sev: .15, cat: 'repeat',  label: 'Skipped the repeat' },
 };
 
@@ -73,6 +74,19 @@ export function prepScore(score) {
 export function cleanNotes(raw) {
   // raw: [{on, off, p, v}] sorted by onset. Mark likely overtone ghosts and resonance re-detections.
   let notes = raw.filter((n) => n.p >= 21 && n.p <= 108).map((n) => ({ ...n, ghost: false })).sort((a, b) => a.on - b.on);
+  // 0) a short, weaker blip that ends exactly where a stronger note of the same pitch begins is the
+  //    transcriber firing early on the same key, not a second strike
+  {
+    const drop = new Set();
+    for (let i = 0; i < notes.length; i++) {
+      const n = notes[i];
+      for (let j = i + 1; j < notes.length && notes[j].on < n.off + 0.03; j++) {
+        const m = notes[j];
+        if (m.p === n.p && Math.abs(m.on - n.off) < 0.02 && n.off - n.on < 0.15 && n.v < m.v) drop.add(n);
+      }
+    }
+    notes = notes.filter((n) => !drop.has(n));
+  }
   // 1) a sustained note split in two by the transcriber: same pitch restarting the instant the last one ended, no louder
   const lastBy = {};
   const kept = [];
@@ -131,7 +145,7 @@ function stayCost(pg, sg) {
   return c;
 }
 
-export function align(S, notes) {
+export function align(S, notes, opts = {}) {
   const G = S.groups, NS = G.length;
   const P = groupPerf(notes.filter((n) => !(n.ghost && n.v < 0.3)));
   if (!P.length) return { P, path: [] };
@@ -152,7 +166,9 @@ export function align(S, notes) {
   };
   {
     const bp = new Int32Array(NS).fill(-1), bt = new Int8Array(NS).fill(3);
-    for (let i = 0; i < NS; i++) { D[i] = C.start + Math.min(cum[i] * 0.02, 3) + matchCost(P[0], G[i]); LT[i] = P[0].t; LS[i] = G[i].t; NM[i] = 1; }
+    // where the player is expected to start: a chosen bar, or where the last live analysis left off
+    const near = opts.startTimes?.length ? (i) => opts.startTimes.some((t) => Math.abs(G[i].t - t) <= S.barLen * 1.5) : null;
+    for (let i = 0; i < NS; i++) { D[i] = C.start + (near ? (near(i) ? 0 : (opts.priorCost ?? 3)) : Math.min(cum[i] * 0.02, 3)) + matchCost(P[0], G[i]); LT[i] = P[0].t; LS[i] = G[i].t; NM[i] = 1; }
     back.push([bp, bt]);
   }
   for (let g = 1; g < P.length; g++) {
@@ -316,10 +332,10 @@ function mk(type, o) {
   return { id: ++MID, type, cat: T.cat, label: T.label, sev: Math.min(1, o.sev ?? T.sev), conf: o.conf ?? 0.8, bar: o.bar, ubar: o.ubar, t: o.t, keys: o.keys || [], played: o.played || [], text: o.text, hand: o.hand, recurring: o.recurring || 0, ctx: o.ctx };
 }
 
-export function analyze(S, rawNotes, history = {}) {
+export function analyze(S, rawNotes, history = {}, opts = {}) {
   MID = 0;
   const notes = cleanNotes(rawNotes);
-  const { P, path } = align(S, notes);
+  const { P, path } = align(S, notes, opts);
   const out = { mistakes: [], notesPlayed: notes.length, P, path };
   if (!path.length) { out.coverage = null; return out; }
   const pr = pairNotes(S, P, path);
@@ -617,6 +633,23 @@ export function analyze(S, rawNotes, history = {}) {
     }
   }
 
+  // --- dynamics against the score's markings, using this piano's calibrated soft/loud levels
+  if (opts.vol && opts.vol.loud > opts.vol.soft + 3) {
+    const target = { pp: 0.1, p: 0.3, mp: 0.45, mf: 0.6, f: 0.8, ff: 0.95 };
+    const name = (L) => (L < 0.2 ? 'pp' : L < 0.38 ? 'p' : L < 0.52 ? 'mp' : L < 0.7 ? 'mf' : L < 0.88 ? 'f' : 'ff');
+    for (const [t0, mark] of S.score.dynamics || []) {
+      if (target[mark] == null) continue;
+      const ev = S.ev.filter((e) => e.h === 0 && e.t >= t0 - 1e-6 && e.t < t0 + S.barLen * 8 && pr.matched.get(e.i)?.p === e.p);
+      if (ev.length < 6) continue;
+      const Ls = ev.map((e) => (pr.matched.get(e.i).db - opts.vol.soft) / (opts.vol.loud - opts.vol.soft)).sort((a, b) => a - b);
+      const L = Ls[Ls.length >> 1];
+      if (L - target[mark] > 0.3) M.push(mk('dynamics', { bar: ev[0].bar, ubar: ev[0].ubar, t: pr.matched.get(ev[0].i).on, conf: 0.65,
+        text: `Bars ${ev[0].bar}–${ev[ev.length - 1].bar} are marked ${mark}; you played them closer to ${name(L)} for this piano. Play from the surface of the keys with less arm weight.` }));
+      if (target[mark] - L > 0.35) M.push(mk('dynamics', { bar: ev[0].bar, ubar: ev[0].ubar, t: pr.matched.get(ev[0].i).on, conf: 0.65,
+        text: `Bars ${ev[0].bar}–${ev[ev.length - 1].bar} are marked ${mark}; you played them closer to ${name(L)}.` }));
+    }
+  }
+
   // de-duplicate by (type, ubar)
   const seenK = new Set();
   out.mistakes = M.filter((m) => { const k = m.type + '|' + m.ubar + '|' + (m.played[0] ?? ''); if (seenK.has(k)) return false; seenK.add(k); return true; })
@@ -662,7 +695,7 @@ export function loopWindow(S, ubar) {
 }
 
 // ---------- loudness of each note, measured from the audio (relative dB) ----------
-export function measureLevels(audio, sr, notes) {
+export function measureLevels(audio, sr, notes, cents = 0) {
   const N = 2048, win = new Float32Array(N);
   for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1));
   const re = new Float64Array(N), im = new Float64Array(N);
@@ -679,7 +712,7 @@ export function measureLevels(audio, sr, notes) {
     return out;
   };
   for (const n of notes) {
-    const f0 = 440 * 2 ** ((n.p - 69) / 12);
+    const f0 = 440 * 2 ** ((n.p - 69) / 12 + cents / 1200);
     const fs = [f0, 2 * f0, 3 * f0].filter((f) => f < sr / 2 - 200);
     const post = bins(Math.max(0, Math.round((n.on + 0.02) * sr)), fs).reduce((a, b) => a + b, 0);
     n.db = 20 * Math.log10(post + 1e-6);
@@ -714,4 +747,61 @@ export function liveBreakdown(r, T, lastOn, nNotes) {
   if (r.coverage.toU >= r.path.length && false) return null;
   const trouble = r.mistakes.some((m) => m.t != null && m.t > lastOn - 3 && m.conf >= 0.6 && m.sev >= 0.3);
   return trouble ? r.coverage.toBar : null;
+}
+
+// ---------- tuning ----------
+// Magnitude of one frequency over a Hann window (Goertzel with a non-integer bin).
+function tone(audio, start, N, f, sr, win) {
+  const w = (2 * Math.PI * f) / sr, c = 2 * Math.cos(w);
+  let s1 = 0, s2 = 0;
+  for (let i = 0; i < N; i++) { const s0 = (audio[start + i] || 0) * win[i] + c * s1 - s2; s2 = s1; s1 = s0; }
+  return Math.sqrt(Math.max(0, s1 * s1 + s2 * s2 - c * s1 * s2));
+}
+const hann = (N) => { const w = new Float32Array(N); for (let i = 0; i < N; i++) w[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1)); return w; };
+
+// Quick tune: the player holds one known note (A4 by default). Returns how far the piano is from
+// concert pitch in cents (negative = flat), or null if no clear note was heard.
+export function measureHeldNote(audio, sr, midi = 69) {
+  const N = 16384, win = hann(N), f0 = 440 * 2 ** ((midi - 69) / 12);
+  // loudest stretch of the recording
+  let best = 0, bestI = 0;
+  for (let i = 0; i + N < audio.length; i += 2048) { let e = 0; for (let j = 0; j < N; j += 8) e += audio[i + j] ** 2; if (e > best) { best = e; bestI = i; } }
+  if (best === 0) return null;
+  const starts = [bestI, bestI + 4096, bestI - 4096].filter((s) => s >= 0 && s + N < audio.length);
+  const res = [];
+  for (const s of starts) {
+    let bc = 0, bm = 0, sum = 0, n = 0;
+    for (let c = -110; c <= 110; c++) { const m = tone(audio, s, N, f0 * 2 ** (c / 1200), sr, win); sum += m; n++; if (m > bm) { bm = m; bc = c; } }
+    if (bm > 4 * (sum / n)) res.push(bc); // a clear peak, not noise
+  }
+  if (!res.length) return null;
+  res.sort((a, b) => a - b);
+  return res[res.length >> 1];
+}
+
+// After a take: how far (in cents) the played notes sit from where we think they are.
+export function estimateTuning(audio, sr, notes, cents = 0) {
+  const N = 4096, win = hann(N);
+  const cand = notes.filter((n) => n.p >= 55 && n.p <= 88 && !n.ghost && n.off - n.on > 0.15).sort((a, b) => b.v - a.v).slice(0, 40);
+  const out = [];
+  for (const n of cand) {
+    const s = Math.round((n.on + 0.04) * sr); if (s + N > audio.length) continue;
+    const f0 = 440 * 2 ** ((n.p - 69) / 12 + cents / 1200);
+    let bc = 0, bm = 0;
+    for (let c = -60; c <= 60; c += 2) { const m = tone(audio, s, N, f0 * 2 ** (c / 1200), sr, win); if (m > bm) { bm = m; bc = c; } }
+    out.push(bc);
+  }
+  if (out.length < 6) return null;
+  out.sort((a, b) => a - b);
+  return out[out.length >> 1];
+}
+
+// Shift pitch by resampling (also changes speed by the same tiny ratio). Returns the new audio and
+// the factor k: a time t in the shifted audio is t*k in the original.
+export function shiftPitch(audio, corrCents) {
+  const k = 2 ** (corrCents / 1200);
+  if (Math.abs(corrCents) < 1) return { audio, k: 1 };
+  const n = Math.floor(audio.length / k), out = new Float32Array(n);
+  for (let j = 0; j < n; j++) { const x = j * k, i = Math.floor(x), w = x - i; out[j] = audio[i] * (1 - w) + (audio[i + 1] || 0) * w; }
+  return { audio: out, k };
 }

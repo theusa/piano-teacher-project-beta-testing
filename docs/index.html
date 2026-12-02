@@ -26,9 +26,9 @@ button,select,input{font:inherit;color:inherit}
 .ib{height:40px;min-width:40px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel);cursor:pointer;display:inline-flex;align-items:center;gap:6px;font-size:14px}
 .ib:focus-visible,.btn:focus-visible,#listen:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 .ib svg{width:18px;height:18px}
-main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(340px,440px);height:calc(100% - 61px)}
-#scoreWrap{position:relative;background:var(--bg);overflow:hidden;display:flex;flex-direction:column}
-#score{flex:1;overflow-y:auto;padding:18px clamp(10px,3vw,40px) 60px;scroll-behavior:smooth}
+main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(340px,440px);grid-template-rows:minmax(0,1fr);height:calc(100% - 61px)}
+#scoreWrap{position:relative;background:var(--bg);overflow:hidden;display:flex;flex-direction:column;min-height:0}
+#score{flex:1 1 0;min-height:0;overflow-y:auto;padding:18px clamp(10px,3vw,40px) 60px;scroll-behavior:smooth}
 #score svg{display:block;width:100%;max-width:760px;margin:0 auto;background:var(--paper);color:var(--score-ink);border-radius:4px;box-shadow:0 1px 2px #0002,0 8px 30px #0000000d;padding:2% 3%;overflow:visible}
 #score .nh{cursor:pointer}
 #score .nh[data-s=bad]{color:var(--red)}
@@ -43,10 +43,19 @@ main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(340px,440px);hei
 .pencil.focus{font-size:3.1px;opacity:1}
 .barhi{fill:#ffd84a;opacity:.32}
 .barplay{fill:#1f56c4;opacity:.09}
+.barlive{fill:#1f56c4;opacity:.14}
+.barstart{fill:none;stroke:#1f9d55;stroke-width:.35;stroke-dasharray:1 .6}
+#startChip{position:absolute;left:50%;transform:translateX(-50%);bottom:14px;display:flex;gap:6px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:5px 6px 5px 14px;box-shadow:0 6px 20px #0002;font-size:14px;z-index:3;white-space:nowrap}
+#startChip b{font-weight:600}
+.cal{border-top:1px solid var(--line);padding:12px 0}
+.cal h3{margin:0 0 4px;font:600 17px/1.2 Newsreader,Georgia,serif}
+.cal .res{font-size:15px;margin:8px 0 0;color:var(--ink)}
+.meter{height:8px;border-radius:99px;background:var(--chip);overflow:hidden;margin:10px 0 4px}
+.meter i{display:block;height:100%;width:0;background:#1f9d55;transition:width .08s}
 .legend{position:absolute;left:12px;bottom:10px;display:flex;gap:12px;font-size:13px;color:var(--mute);background:var(--panel);border:1px solid var(--line);padding:4px 10px;border-radius:99px}
 .legend i{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:5px;vertical-align:0}
-aside{display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line);height:100%}
-#log{flex:1;overflow-y:auto;padding:16px 14px 8px;display:flex;flex-direction:column;gap:12px}
+aside{display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--line);height:100%;min-height:0;overflow:hidden}
+#log{flex:1 1 0;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:16px 14px 8px;display:flex;flex-direction:column;gap:12px}
 .msg{display:flex;flex-direction:column;gap:8px;max-width:100%}
 .msg.student{align-items:flex-end}
 .bubble{padding:10px 13px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -94,7 +103,7 @@ body[data-mode=live] #listen::before{border-radius:2px;background:var(--red);ani
 .round{flex:none;width:38px;height:38px;border-radius:50%;border:0;background:var(--chip);cursor:pointer;display:grid;place-items:center}
 .round svg{width:18px;height:18px}
 #dictate[aria-pressed=true]{background:var(--red);color:#fff}
-dialog{border:1px solid var(--line);border-radius:16px;padding:0;background:var(--panel);color:var(--ink);width:min(520px,94vw)}
+dialog{border:1px solid var(--line);border-radius:16px;padding:0;max-height:92svh;overflow:auto;background:var(--panel);color:var(--ink);width:min(520px,94vw)}
 dialog::backdrop{background:#0006}
 .dlg{padding:18px 20px 20px}
 .dlg h2{font:600 22px/1.1 Newsreader,Georgia,serif;margin:0 0 4px}
@@ -124,7 +133,7 @@ body.dev #dev{display:flex}
   main{grid-template-columns:1fr;grid-template-rows:auto 1fr;height:auto;min-height:calc(100svh - 61px)}
   #scoreWrap{height:44svh;border-bottom:1px solid var(--line)}
   #score{padding:10px 8px 40px}
-  aside{border-left:0;height:calc(56svh - 61px);min-height:340px}
+  aside{border-left:0;height:calc(56svh - 61px);min-height:340px;overflow:hidden}
   .legend{display:none}
   .top .by{display:none}
   .ib .lbl{display:none}
@@ -143,6 +152,7 @@ body.dev #dev{display:flex}
 <main>
   <section id="scoreWrap" aria-label="Score">
     <div id="score"></div>
+    <div id="startChip" hidden><span id="startLabel"></span><button class="btn primary" id="startHere" type="button">Start here</button><button class="btn" id="startAuto" type="button" aria-label="Back to automatic">Auto</button></div>
     <div id="dev"><span id="devStats">Developer view</span><button class="btn" id="saveTake" type="button">Save last take</button><span id="ver"></span></div>
     <div class="legend"><span><i style="background:var(--red)"></i>Mistake</span><span><i style="background:#e08a1e"></i>Missed</span><span><i style="background:#1f56c4"></i>Fixed / playing</span></div>
   </section>
@@ -168,6 +178,8 @@ body.dev #dev{display:flex}
   <div class="seg" id="level"><button type="button" data-v="strict">Strict</button><button type="button" data-v="balanced">Balanced</button><button type="button" data-v="flow">Let me play</button></div>
   <p id="levelNote"></p>
   <div id="cats"></div>
+  <div class="row"><span>Your piano<span class="hint" id="pianoStatus">Standard tuning, loudness not set</span></span><button class="btn" id="openCal" type="button">Set up</button></div>
+  <div class="row"><label for="stopSound">Chime when I should stop <span class="hint">for when you're reading your own music</span></label><input type="checkbox" id="stopSound"></div>
   <div id="aiRow">
     <div class="row"><label for="apiKey">Anthropic API key <span class="hint">for the chat; stays in this browser</span></label></div>
     <input id="apiKey" type="password" autocomplete="off" placeholder="sk-ant-…" class="field">
@@ -176,6 +188,26 @@ body.dev #dev{display:flex}
   <div class="row"><label for="devToggle">Developer view <span class="hint">timing, and save takes to send back</span></label><input type="checkbox" id="devToggle"></div>
   <div class="row" id="speakRow" hidden><label for="speak">Read my messages out loud</label><input type="checkbox" id="speak"></div>
   <div class="foot"><button class="btn primary" id="closeSettings" type="button">Done</button></div>
+</div></dialog>
+
+<dialog id="calDlg"><div class="dlg">
+  <h2>Set up for your piano</h2>
+  <p>Put your device where it will sit while you practice, then do these once. It takes under a minute.</p>
+  <div class="cal">
+    <h3>1. Tuning</h3>
+    <p>Play the A above middle C and hold it with the pedal for 3 seconds.</p>
+    <div class="actions"><button class="btn primary" id="calTune" type="button">Listen for the A</button><button class="btn" id="calTuneReset" type="button">Standard pitch</button></div>
+    <div class="meter"><i id="meterTune"></i></div>
+    <p class="res" id="tuneRes"></p>
+  </div>
+  <div class="cal">
+    <h3>2. Soft and loud</h3>
+    <p>So I know what pp and ff sound like on this piano from where your device sits.</p>
+    <div class="actions"><button class="btn primary" id="calSoft" type="button">Play softly (5 s)</button><button class="btn primary" id="calLoud" type="button">Play loudly (5 s)</button></div>
+    <div class="meter"><i id="meterVol"></i></div>
+    <p class="res" id="volRes"></p>
+  </div>
+  <div class="foot"><button class="btn primary" id="closeCal" type="button">Done</button></div>
 </div></dialog>
 
 <dialog id="piecesDlg"><div class="dlg">

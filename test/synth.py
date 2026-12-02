@@ -7,11 +7,11 @@ from scipy.signal import fftconvolve
 
 SR = 22050
 rng = np.random.default_rng(7)
-score = json.load(open('/home/claude/app/score.json'))
+score = json.load(open('/home/claude/piano-teacher-project-beta-testing/public/score.json'))
 EV = score['events']
 
 def tone(midi, dur, vel):
-    f0 = 440 * 2 ** ((midi - 69) / 12)
+    f0 = 440 * 2 ** ((midi - 69) / 12 + float(__import__("os").environ.get("DETUNE", "0")) / 1200)
     L = int(SR * (dur + 1.2))
     t = np.arange(L) / SR
     B = 0.0004

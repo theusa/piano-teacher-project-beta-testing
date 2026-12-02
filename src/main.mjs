@@ -3,11 +3,13 @@ import { BasicPitch, outputToNotesPoly, addPitchBendsToNoteEvents, noteFramesToT
 import * as tf from '@tensorflow/tfjs';
 import { LiveListener, warmUp, encodeWav } from './live.mjs';
 import { pickLiveStop, liveBreakdown } from './engine.mjs';
+import { measureHeldNote, estimateTuning, shiftPitch } from './engine.mjs';
 import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, TYPES, CATS, LEVELS, noteName } from './engine.mjs';
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
+const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
 
 // ---------- persistence (this device only) ----------
@@ -116,11 +118,12 @@ function loadScript(src) { return new Promise((res, rej) => { if (window.BP_MODE
 async function transcribe(audio, onPct) {
   const bp = await getBP();
   let peak = 0; for (let i = 0; i < audio.length; i++) peak = Math.max(peak, Math.abs(audio[i]));
-  const a = peak > 0 && peak < 0.5 ? audio.map((x) => (x / peak) * 0.7) : audio;
+  const norm = peak > 0 && peak < 0.5 ? audio.map((x) => (x / peak) * 0.7) : audio;
+  const { audio: a, k } = shiftPitch(norm, -cents()); // pull an out-of-tune piano onto the right keys
   const frames = [], onsets = [], contours = [];
   await bp.evaluateModel(a, (f, o, c) => { frames.push(...f); onsets.push(...o); contours.push(...c); }, (p) => onPct && onPct(p));
   const notes = noteFramesToTime(addPitchBendsToNoteEvents(contours, outputToNotesPoly(frames, onsets, 0.5, 0.3, 5, true, null, null, true, 11)));
-  return notes.map((n) => ({ on: n.startTimeSeconds, off: n.startTimeSeconds + n.durationSeconds, p: n.pitchMidi, v: n.amplitude })).sort((x, y) => x.on - y.on);
+  return notes.map((n) => ({ on: n.startTimeSeconds * k, off: (n.startTimeSeconds + n.durationSeconds) * k, p: n.pitchMidi, v: n.amplitude })).sort((x, y) => x.on - y.on);
 }
 
 async function decodeFile(file) {
@@ -146,7 +149,7 @@ async function handleFile(file, phrase) {
     if (audio.length < SR * 1.5) throw new Error('short');
     setStatus(msg, 'Hearing the notes… 0%');
     const notes = await transcribe(audio, (p) => setStatus(msg, `Hearing the notes… ${Math.round(p * 100)}%`));
-    measureLevels(audio, SR, notes);
+    measureLevels(audio, SR, notes, cents());
     setStatus(msg, 'Following along in the score…');
     await new Promise((r) => setTimeout(r, 30));
     const take = runAnalysis(notes, audio, 'recording', phrase);
@@ -159,9 +162,14 @@ async function handleFile(file, phrase) {
   } finally { app.busy = false; setMode('idle'); }
 }
 
+function analysisOpts() {
+  const o = { vol: app.settings.vol };
+  if (app.startBar) o.startTimes = app.S.groups.filter((g) => g.bar === app.startBar).map((g) => g.t);
+  return o;
+}
 function runAnalysis(notes, audio, kind, phrase) {
   const hist = store.get('ctx', {});
-  const r = analyze(app.S, notes, hist);
+  const r = analyze(app.S, notes, hist, analysisOpts());
   const take = { ...r, notes, audio, kind, at: Date.now(), phrase, id: app.takes.length + 1 };
   // remember wrong notes in context, so a repeat next session counts as "learned wrong"
   for (const k of Object.keys(r.ctxHistory || {})) hist[k] = (hist[k] || 0) + 1;
@@ -171,6 +179,8 @@ function runAnalysis(notes, audio, kind, phrase) {
   store.set('sessions', sessions.slice(-30));
   app.takes.push(take); app.take = take;
   markTake(take);
+  // does the piano sound out of tune compared with what we assume?
+  try { take.tuneResidual = estimateTuning(audio, SR, notes, cents()); } catch {}
   return take;
 }
 
@@ -189,7 +199,7 @@ async function startLive(phrase) {
   let L;
   try {
     const bp = await getBP();
-    L = new LiveListener(await bp.model, {});
+    L = new LiveListener(await bp.model, { cents: cents() });
     await L.start();
   } catch (e) {
     console.error(e);
@@ -198,11 +208,12 @@ async function startLive(phrase) {
     return;
   }
   live = L;
-  Object.assign(live, { phrase, stopped: new Set(), lastAnalysis: null, analysing: false, began: null, stopInfo: null });
+  Object.assign(live, { phrase, stopped: new Set(), lastAnalysis: null, analysing: false, began: null, stopInfo: null, track: [] });
+  app.followBar = null;
   live.onNotes = (fresh, T) => { if (live.began == null) live.began = fresh[0].on; liveCheck(T); };
   live.onTick = (T) => { liveSilence(T); devTick(); };
   setMode('live');
-  coach(phrase ? `Go ahead: bars ${phrase.fromBar}–${phrase.toBar}. I'm listening.` : "I'm listening. Start whenever you're ready, from anywhere in the piece.", { quiet: true });
+  coach(phrase ? `Go ahead: bars ${phrase.fromBar}–${phrase.toBar}. I'm listening.` : app.startBar ? `I'm listening. Start at bar ${app.startBar}.` : "I'm listening. Start whenever you're ready, from anywhere in the piece.", { quiet: true });
 }
 
 // run the analysis on the last few seconds each time new notes arrive; stop for egregious mistakes
@@ -213,13 +224,23 @@ function liveCheck(T) {
   try {
     const recent = live.notes.filter((n) => n.on > T - 14);
     if (recent.length < 4) return;
-    const r = analyze(app.S, recent, liveHistory());
+    // where should this window start in the score? where we last placed the player at that moment,
+    // or, at the beginning of the take, the bar they chose
+    const opts = { vol: app.settings.vol };
+    const w0 = recent[0].on;
+    const known = live.track.filter((x) => x.t <= w0 + 0.05);
+    if (known.length) { opts.startTimes = [known[known.length - 1].st]; opts.priorCost = 4; }
+    else if (live.phrase) opts.startTimes = app.S.groups.filter((g) => g.ubar === live.phrase.startU).map((g) => g.t);
+    else if (app.startBar) opts.startTimes = app.S.groups.filter((g) => g.bar === app.startBar).map((g) => g.t);
+    const r = analyze(app.S, recent, liveHistory(), opts);
     live.lastAnalysis = r; live.analyseMs = performance.now() - ta;
+    live.track = r.path.filter((st) => st.type !== 'stay').map((st) => ({ t: r.P[st.pg].t, st: app.S.groups[st.sg].t }));
+    follow(r);
     for (const m of r.mistakes) if (m.ctx) (sessOcc[m.ctx] ||= new Set()).add(m.ubar);
     const lastOn = recent[recent.length - 1].on;
     const stopper = pickLiveStop(r, T, lastOn, app.settings, live);
     if (live.phrase && r.coverage && r.coverage.toU >= live.phrase.endU) live.phraseDoneAt ||= T;
-    if (stopper) { live.stopInfo = { m: stopper, heardAt: T, delay: T - stopper.t }; stopLive('stop', stopper); }
+    if (stopper) { chime(); live.stopInfo = { m: stopper, heardAt: T, delay: T - stopper.t }; stopLive('stop', stopper); }
   } catch (e) { console.error(e); } finally { if (live) live.analysing = false; }
 }
 function liveSilence(T) {
@@ -233,7 +254,7 @@ function liveSilence(T) {
   const bar = !atEnd && !live.stopped.has('breakdown') ? liveBreakdown(r, T, lastOn, live.notes.length) : null;
   if (bar) {
     const m = { id: -1, type: 'breakdown', cat: 'flow', label: TYPES.breakdown.label, sev: TYPES.breakdown.sev, conf: 0.85, bar, ubar: r.coverage.toU, t: lastOn, keys: [], played: [], text: `You stopped in bar ${bar}. Take it from two bars earlier, slowly, and keep going through the spot.` };
-    if (shouldStop(m, app.settings)) { live.stopped.add('breakdown'); live.stopInfo = { m, heardAt: T, delay: gap }; stopLive('stop', m); return; }
+    if (shouldStop(m, app.settings)) { chime(); live.stopped.add('breakdown'); live.stopInfo = { m, heardAt: T, delay: gap }; stopLive('stop', m); return; }
   }
   if (gap > 4.5) stopLive('silence');
 }
@@ -246,8 +267,9 @@ async function stopLive(reason, stopper) {
   live = null;
   setMode('idle');
   if (notes.length < 4) { coach("I didn't hear enough piano to follow. Put the device near the piano, then try again."); return; }
-  measureLevels(audio, SR, notes);
+  measureLevels(audio, SR, notes, cents());
   const take = runAnalysis(notes, audio, 'live', L.phrase);
+  app.svg.querySelectorAll('.barlive').forEach((x) => x.remove());
   take.liveStats = { ...L.stats, analyseMs: L.analyseMs, stopInfo: L.stopInfo && { type: L.stopInfo.m.type, bar: L.stopInfo.m.bar, delay: L.stopInfo.delay } };
   devTick(take);
   if (reason === 'stop' && stopper) {
@@ -263,11 +285,40 @@ async function stopLive(reason, stopper) {
   } else await reportTake(take, { live: true });
 }
 
+// follow the player through the score while they play
+function follow(r) {
+  const st = [...r.path].reverse().find((x) => x.type !== 'stay');
+  if (!st) return;
+  const g = app.S.groups[st.sg];
+  if (g.bar !== app.followBar) { app.followBar = g.bar; showBar(g.bar, false, 'barlive'); ensureVisible(g.bar); }
+  for (const e of g.ev) { const n = $('#n' + e.k, app.svg); if (n) { n.classList.add('sound'); setTimeout(() => n.classList.remove('sound'), 350); } }
+}
+function ensureVisible(bar) {
+  const b = app.bars[bar]; if (!b) return;
+  const box = $('#score'), r = app.svg.getBoundingClientRect(), scale = r.width / app.svg.viewBox.baseVal.width;
+  const top = b.sy0 * scale + r.top - box.getBoundingClientRect().top + box.scrollTop, bottom = b.sy1 * scale + r.top - box.getBoundingClientRect().top + box.scrollTop;
+  if (top < box.scrollTop + 8 || bottom > box.scrollTop + box.clientHeight - 8) box.scrollTo({ top: Math.max(0, top - box.clientHeight * 0.25), behavior: 'smooth' });
+}
+// a sound that means "stop", unlike any piano note, for players looking at their own music
+function chime() {
+  if (app.settings.stopSound === false) return;
+  try {
+    const ctx = outCtx(), t = ctx.currentTime + 0.01;
+    for (const [f, d] of [[1568, 0], [1175, 0.16]]) {
+      const o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'triangle'; o.frequency.value = f;
+      g.gain.setValueAtTime(0, t + d); g.gain.linearRampToValueAtTime(0.35, t + d + 0.01); g.gain.exponentialRampToValueAtTime(0.001, t + d + 0.5);
+      o.connect(g); g.connect(ctx.destination); o.start(t + d); o.stop(t + d + 0.55);
+    }
+    navigator.vibrate?.([120, 60, 120]);
+  } catch {}
+}
+
 // ---------- playback (phrase loops) ----------
 let audioOut = null, playing = null;
 function outCtx() { const Ctx = window.AudioContext || window.webkitAudioContext; audioOut ||= new Ctx(); audioOut.resume?.(); return audioOut; }
 function pianoNote(ctx, dest, p, t, dur, vel) {
-  const f = 440 * 2 ** ((p - 69) / 12);
+  const f = 440 * 2 ** ((p - 69) / 12 + cents() / 1200); // in this piano's tuning
   const g = ctx.createGain(), lp = ctx.createBiquadFilter();
   lp.type = 'lowpass'; lp.frequency.setValueAtTime(Math.min(9000, f * 9), t); lp.frequency.exponentialRampToValueAtTime(Math.max(400, f * 2.5), t + 1.2);
   const decay = Math.max(0.5, 2.6 - (p - 40) * 0.035);
@@ -294,14 +345,15 @@ async function playPhrase(ubar, mode = 'slow', opts = {}) {
   const repeats = opts.repeats ?? (mode === 'slow' ? 3 : 1);
   const P = (playing = { cancel: false, timers: [], gain });
   const seqCorrect = W.ev.map((e) => ({ t: (e.t - W.ts) * spw / pct, p: e.p, d: Math.max(0.1, e.d * spw / pct), v: e.h === 0 ? 0.9 : 0.6, k: e.k }));
-  let seqStudent = null;
-  if (mode === 'compare' && app.take) {
+  // "you": the actual recording of this phrase, not a re-synthesis of what we detected
+  let clip = null;
+  if (mode === 'compare' && app.take?.audio) {
     const gs = new Set(app.S.groups.filter((g) => g.ubar >= W.startU && g.ubar <= W.endU).map((g) => g.gi));
-    const steps = app.take.path.filter((s) => gs.has(s.sg));
-    if (steps.length) {
-      const ns = steps.flatMap((s) => app.take.P[s.pg].notes).filter((n) => !n.ghost);
-      const t0 = ns[0]?.on ?? 0;
-      seqStudent = ns.map((n) => ({ t: n.on - t0, p: n.p, d: Math.max(0.1, Math.min(1.5, n.off - n.on)), v: 0.8 }));
+    const times = app.take.path.filter((st) => gs.has(st.sg)).map((st) => app.take.P[st.pg].t).sort((a, b) => a - b);
+    const run = []; for (const t of times) { if (run.length && t - run[run.length - 1] > 3) break; run.push(t); }
+    if (run.length) {
+      const a = Math.max(0, Math.floor((run[0] - 0.15) * SR)), b = Math.min(app.take.audio.length, Math.ceil((run[run.length - 1] + 0.9) * SR));
+      if (b > a) { const buf = ctx.createBuffer(1, b - a, SR); buf.copyToChannel(app.take.audio.slice(a, b), 0); clip = buf; }
     }
   }
   const label = mode === 'slow' ? `Bars ${W.fromBar}–${W.toBar} at ${Math.round(pct * 100)}% speed` : mode === 'correct' ? `Bars ${W.fromBar}–${W.toBar}, the way it's written` : `Bars ${W.fromBar}–${W.toBar}: you, then the score`;
@@ -320,8 +372,12 @@ async function playPhrase(ubar, mode = 'slow', opts = {}) {
     return Math.max(...seq.map((n) => n.t + n.d));
   };
   let t = ctx.currentTime + 0.15;
-  if (mode === 'compare' && seqStudent) {
-    const len = schedule(seqStudent, t, false);
+  if (mode === 'compare' && clip) {
+    const src = ctx.createBufferSource(); src.buffer = clip;
+    const cg = ctx.createGain(); let pk = 0; const d = clip.getChannelData(0); for (let i = 0; i < d.length; i += 4) pk = Math.max(pk, Math.abs(d[i]));
+    cg.gain.value = pk > 0 ? Math.min(8, 0.8 / pk) : 1; // bring quiet recordings up to a comfortable level
+    src.connect(cg); cg.connect(gain); src.start(t);
+    const len = clip.duration;
     P.timers.push(setTimeout(() => setPlayUI('Now the score'), (len + 0.6) * 1000));
     t += len + 0.9;
   }
@@ -386,6 +442,7 @@ function stillUnsure(take) { return take.mistakes.filter((m) => m.conf >= 0.45 &
 
 async function reportTake(take, { live }) {
   const cov = take.coverage;
+  setTimeout(() => suggestTuning(take), 400);
   if (!cov) { coach("I couldn't match what I heard to Für Elise. Is the piano close to the microphone? Try again a little closer."); return; }
   const confident = take.mistakes.filter((m) => m.conf >= 0.6);
   const pri = take.priorities;
@@ -619,6 +676,10 @@ function renderSettings() {
     row.appendChild(s); box.appendChild(row);
   }
   $('#speak').checked = !!app.settings.speak;
+  $('#stopSound').checked = app.settings.stopSound !== false;
+  const t = app.settings.tune?.cents, v = app.settings.vol;
+  $('#pianoStatus').textContent = (t ? `${Math.abs(t)} cents ${t < 0 ? 'flat' : 'sharp'}` : 'Standard tuning') + ' · ' + (v?.soft != null && v?.loud != null ? 'loudness set' : 'loudness not set');
+  $('#tuneRes').textContent = app.settings.tune ? describeTune(t) : '';
   $('#apiKey').value = app.settings.apiKey || '';
   $('#model').value = app.settings.model || 'claude-sonnet-5-5';
   $('#devToggle').checked = !!app.dev;
@@ -630,14 +691,94 @@ function renderSettings() {
 function setMode(m) {
   document.body.dataset.mode = m;
   const b = $('#listen');
-  b.textContent = m === 'live' ? 'Stop' : m === 'working' ? 'Working…' : app.liveOK === false ? 'Record' : 'Listen';
+  b.textContent = m === 'live' ? 'Stop' : m === 'working' ? 'Working…' : app.liveOK === false ? 'Record' : app.startBar ? `Listen from bar ${app.startBar}` : 'Listen';
   b.disabled = m === 'working';
 }
 function setPlayUI(label) { const p = $('#playing'); if (label) { p.hidden = false; $('#playingLabel').textContent = label; } else p.hidden = true; }
 function listen() {
+  outCtx(); // unlock sound now (a tap), so the stop chime can play later
   if (live?.on) { stopLive('user'); return; }
   if (app.liveOK === false) { $('#file').click(); return; }
   startLive();
+}
+
+// ---------- set up for this piano: tuning and soft/loud ----------
+async function recordClip(seconds, meter) {
+  const L = new LiveListener(null, { onLevel: (rms) => { if (meter) meter.style.width = Math.min(100, Math.round(Math.sqrt(rms) * 260)) + '%'; } });
+  await L.start();
+  await new Promise((r) => setTimeout(r, seconds * 1000));
+  const { audio } = await L.stop();
+  if (meter) meter.style.width = '0%';
+  return audio;
+}
+function describeTune(c) {
+  if (c == null) return 'Standard pitch (A = 440 Hz).';
+  const a = Math.abs(c);
+  if (a < 6) return `Your piano is in tune (${c > 0 ? '+' : ''}${c} cents). No correction needed.`;
+  return `Your piano is ${a} cents ${c < 0 ? 'flat' : 'sharp'}${a >= 35 ? ' (close to half a semitone)' : ''}. I'll correct for it.`;
+}
+async function calTune() {
+  const b = $('#calTune'); b.disabled = true; b.textContent = 'Listening… hold the A';
+  try {
+    const audio = await recordClip(3.2, $('#meterTune'));
+    const c = measureHeldNote(audio, SR, 69);
+    if (c == null || Math.abs(c) > 100) { $('#tuneRes').textContent = "I couldn't hear a clear A. Play the A above middle C firmly, hold it, and try again."; return; }
+    app.settings.tune = { cents: c, at: Date.now() }; saveSettings(); renderSettings();
+    $('#tuneRes').textContent = describeTune(c);
+  } catch (e) { $('#tuneRes').textContent = "I couldn't use the microphone. Allow microphone access and try again."; }
+  finally { b.disabled = false; b.textContent = 'Listen for the A'; }
+}
+async function calVol(which) {
+  const b = which === 'soft' ? $('#calSoft') : $('#calLoud'), label = b.textContent;
+  b.disabled = true; b.textContent = which === 'soft' ? 'Play softly…' : 'Play loudly…';
+  try {
+    const audio = await recordClip(5, $('#meterVol'));
+    b.textContent = 'Measuring…';
+    const notes = await transcribe(audio);
+    measureLevels(audio, SR, notes, cents());
+    const dbs = notes.map((n) => n.db).filter((x) => x > -100).sort((a, b) => a - b);
+    if (dbs.length < 4) { $('#volRes').textContent = "I didn't hear enough notes. Play a few bars, then try again."; return; }
+    const v = (app.settings.vol ||= {});
+    v[which] = dbs[dbs.length >> 1]; saveSettings();
+    if (v.soft != null && v.loud != null) {
+      const range = v.loud - v.soft;
+      $('#volRes').textContent = range < 6 ? `Soft and loud only differ by ${range.toFixed(0)} dB from here. Move the device closer to the piano, or play the soft one softer, and redo both.` : `Set: ${range.toFixed(0)} dB between your soft and your loud. I'll judge dynamics against that.`;
+    } else $('#volRes').textContent = which === 'soft' ? 'Soft level saved. Now play loudly.' : 'Loud level saved. Now play softly.';
+    renderSettings();
+  } catch (e) { console.error(e); $('#volRes').textContent = "I couldn't use the microphone. Allow microphone access and try again."; }
+  finally { b.disabled = false; b.textContent = label; }
+}
+function suggestTuning(take) {
+  const r = take.tuneResidual;
+  if (r == null || Math.abs(r) < 20 || app.tuneSuggested) return;
+  app.tuneSuggested = true;
+  const est = cents() + r;
+  coach(`Your piano sounds about ${Math.abs(Math.round(est))} cents ${est < 0 ? 'flat' : 'sharp'} compared to what I'm assuming. That makes some right notes sound wrong to me. Run a quick tune so I hear it correctly.`, {
+    actions: [{ label: 'Quick tune', primary: true, fn: () => $('#calDlg').showModal() },
+      ...(Math.abs(est) <= 45 ? [{ label: `Use ${Math.round(est)} cents`, fn: () => { app.settings.tune = { cents: Math.round(est), at: Date.now(), auto: true }; saveSettings(); renderSettings(); coach(describeTune(Math.round(est)) + ' Play it again and the false wrong notes should be gone.', { quiet: true }); } }] : [])] });
+}
+
+// ---------- choosing where to start ----------
+function barAt(evt) {
+  const pt = app.svg.createSVGPoint(); pt.x = evt.clientX; pt.y = evt.clientY;
+  const p = pt.matrixTransform(app.svg.getScreenCTM().inverse());
+  let best = null;
+  for (const [n, b] of Object.entries(app.bars)) if (p.y >= b.sy0 && p.y <= b.sy1 && p.x >= b.x0 - 2.5 && p.x <= b.x1 + 3) best = +n;
+  return best;
+}
+function setStart(bar) {
+  app.startBar = bar;
+  app.under.querySelectorAll('.barstart').forEach((x) => x.remove());
+  if (bar) showBar(bar, false, 'barstart');
+  $('#startChip').hidden = !bar; $('#startHere').hidden = true;
+  if (bar) $('#startLabel').textContent = `Starting at bar ${bar}`;
+  setMode(document.body.dataset.mode);
+}
+function offerStart(bar) {
+  if (live?.on) return;
+  $('#startChip').hidden = false; $('#startHere').hidden = false;
+  $('#startLabel').replaceChildren(document.createTextNode('Bar '), el('b', '', String(bar)));
+  $('#startHere').onclick = () => { setStart(bar); if (app.liveOK !== false) startLive(); else coach(`Start your recording at bar ${bar}.`, { quiet: true }); };
 }
 
 // ---------- developer view: timing, and saving takes to send back for debugging ----------
@@ -691,17 +832,27 @@ async function boot() {
   $('#model').onchange = (e) => { app.settings.model = e.target.value; saveSettings(); };
   $('#devToggle').onchange = (e) => { app.dev = e.target.checked; store.set('dev', app.dev); document.body.classList.toggle('dev', app.dev); devTick(); };
   $('#saveTake').onclick = saveTake;
+  $('#stopSound').onchange = (e) => { app.settings.stopSound = e.target.checked; saveSettings(); if (e.target.checked) chime(); };
+  $('#openCal').onclick = () => { $('#settings').close(); $('#calDlg').showModal(); };
+  $('#closeCal').onclick = () => $('#calDlg').close();
+  $('#calTune').onclick = calTune;
+  $('#calTuneReset').onclick = () => { app.settings.tune = null; saveSettings(); renderSettings(); $('#tuneRes').textContent = describeTune(null); };
+  $('#calSoft').onclick = () => calVol('soft');
+  $('#calLoud').onclick = () => calVol('loud');
+  $('#startAuto').onclick = () => { setStart(null); $('#startChip').hidden = true; };
   $('#pieces').onclick = () => $('#piecesDlg').showModal();
   $('#closePieces').onclick = () => $('#piecesDlg').close();
   $('#score').addEventListener('click', (e) => {
-    const g = e.target.closest('.nh'); if (!g) return;
-    const ev = app.S.ev.find((x) => 'n' + x.k === g.id); if (!ev) return;
-    showBar(ev.bar, false);
-    const m = app.take?.mistakes.find((x) => x.keys.includes(ev.k));
-    if (m) markTake(app.take, m);
+    // a marked mistake: show it; anywhere else on a bar: offer to start there
+    const g = e.target.closest('.nh');
+    const ev = g && app.S.ev.find((x) => 'n' + x.k === g.id);
+    const m = ev && app.take?.mistakes.find((x) => x.keys.includes(ev.k) && x.conf >= 0.6);
+    if (m) { markTake(app.take, m); return; }
+    const bar = ev ? ev.bar : barAt(e);
+    if (bar) { showBar(bar, false); offerStart(bar); }
   });
   const hello = app.liveOK
-    ? "Hi! I'm your piano coach for Für Elise. Tap Listen and play from anywhere in the piece. I'll follow along in the score, stop you if something big goes wrong, and save the small things for the end. You can change how strict I am with the settings button."
+    ? "Hi! I'm your piano coach for Für Elise. Tap Listen and play from anywhere in the piece, or tap a bar in the score to tell me where you'll start. I'll follow along, stop you if something big goes wrong, and save the small things for the end. If your piano isn't perfectly in tune, run Set up for your piano in settings first."
     : "Hi! I'm your piano coach for Für Elise. Record yourself playing (any section, or the whole piece) with your phone's camera or voice recorder, then send it here. I'll follow along in the score, tell you what went wrong and why, and loop the tricky phrases for you. You can also just ask me questions.";
   coach(hello, { quiet: true, actions: app.liveOK ? [] : [{ label: 'Record or upload', primary: true, fn: () => $('#file').click() }] });
   // capabilities (window.claude may arrive a moment after load)
