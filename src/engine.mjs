@@ -1,6 +1,12 @@
 // Für Elise feedback engine: align transcribed notes to the score, then explain mistakes by core cause.
 // Pure functions; used by the browser app and the Node test harness.
 
+// Für Elise's sections (printed bar numbers)
+export const SECTIONS = [
+  { name: 'A theme', from: 1, to: 22 }, { name: 'B section (F major)', from: 23, to: 37 }, { name: 'A theme (return)', from: 38, to: 58 },
+  { name: 'C section (over low A)', from: 59, to: 76 }, { name: 'Transition', from: 77, to: 81 }, { name: 'A theme (final)', from: 82, to: 103 },
+];
+
 export const CATS = {
   pitch: 'Wrong notes',
   missing: 'Missing & extra notes',
@@ -38,6 +44,10 @@ export const TYPES = {
   smudge:           { sev: .20, cat: 'touch',   label: 'Caught a neighboring key' },
   accent:           { sev: .20, cat: 'touch',   label: 'Bumped note' },
   dynamics:         { sev: .30, cat: 'touch',   label: 'Dynamic marking missed' },
+  flat_dynamics:    { sev: .30, cat: 'touch',   label: 'All one volume' },
+  section_contrast: { sev: .30, cat: 'touch',   label: 'No contrast between sections' },
+  uneven_volume:    { sev: .25, cat: 'touch',   label: 'Uneven E–D♯ figure' },
+  heavy_ending:     { sev: .25, cat: 'touch',   label: 'Heavy phrase endings' },
   skipped_repeat:   { sev: .15, cat: 'repeat',  label: 'Skipped the repeat' },
 };
 
@@ -93,6 +103,8 @@ export function cleanNotes(raw) {
   for (const n of notes) {
     const prev = lastBy[n.p];
     if (prev && Math.abs(n.on - prev.off) < 0.04 && n.on - prev.on > 0.12 && n.on - prev.on < 0.6 && n.v <= prev.v * 0.95) { prev.off = Math.max(prev.off, n.off); continue; }
+    // picking up exactly where the last one stopped, no louder: the transcriber split one sustained note
+    if (prev && Math.abs(n.on - prev.off) < 0.012 && n.on - prev.on > 0.05 && n.on - prev.on < 0.6 && n.v <= prev.v * 1.05) { prev.off = Math.max(prev.off, n.off); continue; }
     if (prev && n.on < prev.off) prev.off = n.on;
     kept.push(n); lastBy[n.p] = n;
   }
@@ -124,7 +136,7 @@ function groupPerf(notes, tol = 0.045) {
 }
 
 // ---------- alignment (Viterbi over score positions, with skips, insertions and jumps) ----------
-const C = { ins: 1.0, del: 1.0, sub: 1.25, split: 0.35, jump: 6, start: 1.5, ghost: 0.15, maxSkip: 6 };
+const C = { ins: 1.0, del: 1.0, sub: 1.25, split: 0.35, back: 1.4, jump: 6, start: 1.5, ghost: 0.15, maxSkip: 6 };
 
 function matchCost(pg, sg) {
   const sp = sg.ev.map((e) => e.p);
@@ -155,7 +167,7 @@ export function align(S, notes, opts = {}) {
   const UG = G.slice(0, -1).map((g, i) => ({ ev: [...g.ev, ...G[i + 1].ev] }));
   let D = new Float64Array(NS).fill(INF);
   // per-state timing memory of the best path into it
-  let LT = new Float64Array(NS), LS = new Float64Array(NS), SPW = new Float64Array(NS).fill(S.score.nominalWholeSec), NM = new Int32Array(NS);
+  let LT = new Float64Array(NS), LS = new Float64Array(NS), SPW = new Float64Array(NS).fill(S.score.nominalWholeSec), NM = new Int32Array(NS), LB = new Float64Array(NS).fill(-99);
   const back = [];
   const tcost = (ds, dp, spw, n) => {
     if (ds <= 0) return 0;
@@ -173,7 +185,7 @@ export function align(S, notes, opts = {}) {
   }
   for (let g = 1; g < P.length; g++) {
     const N = new Float64Array(NS).fill(INF);
-    const nLT = new Float64Array(NS), nLS = new Float64Array(NS), nSPW = new Float64Array(NS), nNM = new Int32Array(NS);
+    const nLT = new Float64Array(NS), nLS = new Float64Array(NS), nSPW = new Float64Array(NS), nNM = new Int32Array(NS), nLB = new Float64Array(NS);
     const bp = new Int32Array(NS), bt = new Int8Array(NS);
     let best = INF, bestJ = 0;
     for (let j = 0; j < NS; j++) if (D[j] < best) { best = D[j]; bestJ = j; }
@@ -181,23 +193,32 @@ export function align(S, notes, opts = {}) {
     for (let i = 0; i < NS; i++) mc[i] = matchCost(P[g], G[i]);
     if (P[g].notes.length >= 2) for (let i = 0; i + 1 < NS; i++) if (mc[i] > 0.5 && mc[i + 1] > 0.5) mu[i + 1] = matchCost(P[g], UG[i]) + 0.4;
     const tg = P[g].t;
+    // only real notes (not faint detections) can move the player backwards or far away in the score
+    const real = P[g].notes.some((n) => !n.ghost);
     for (let j = 0; j < NS; j++) {
       const d = D[j]; if (d >= INF) continue;
       const dp = tg - LT[j];
       // stay (insertion / split chord / restrike): cheap only when close in time to the last matched onset
       const st = d + stayCost(P[g], G[j]) + (dp > 0.25 ? 1.3 : 0);
-      if (st < N[j]) { N[j] = st; bp[j] = j; bt[j] = 0; nLT[j] = LT[j]; nLS[j] = LS[j]; nSPW[j] = SPW[j]; nNM[j] = NM[j]; }
+      if (st < N[j]) { N[j] = st; bp[j] = j; bt[j] = 0; nLT[j] = LT[j]; nLS[j] = LS[j]; nSPW[j] = SPW[j]; nNM[j] = NM[j]; nLB[j] = LB[j]; }
+      // played a short stretch again (an extra time through a figure): go back up to a bar, cheaply
+      // (going back again right after a jump is not cheap: chains of short hops must not fake a restart)
+      const backC = C.back + (tg - LB[j] < 1.2 ? 4 : 0);
+      if (real) for (let i = j - 1; i >= 0 && G[j].t - G[i].t <= S.barLen * 1.05; i--) {
+        const v = d + backC + mc[i];
+        if (v < N[i]) { N[i] = v; bp[i] = j; bt[i] = 5; nLT[i] = tg; nLS[i] = G[i].t; nSPW[i] = SPW[j]; nNM[i] = NM[j] + 1; nLB[i] = tg; }
+      }
       // one played chord covering two consecutive score onsets (e.g. a short note landing early)
       if (j + 2 < NS && mu[j + 2] < INF) {
         const i = j + 2, ds = G[j + 1].t - LS[j];
         const v = d + mu[i] + tcost(ds, dp, SPW[j], NM[j]);
-        if (v < N[i]) { N[i] = v; bp[i] = j; bt[i] = 4; nLT[i] = tg; nLS[i] = G[i].t; nSPW[i] = SPW[j]; nNM[i] = NM[j] + 1; }
+        if (v < N[i]) { N[i] = v; bp[i] = j; bt[i] = 4; nLT[i] = tg; nLS[i] = G[i].t; nSPW[i] = SPW[j]; nNM[i] = NM[j] + 1; nLB[i] = LB[j]; }
       }
       for (let i = j + 1; i <= Math.min(NS - 1, j + 1 + C.maxSkip); i++) {
         const ds = G[i].t - LS[j];
         const v = d + (cum[i] - cum[j + 1]) + mc[i] + tcost(ds, dp, SPW[j], NM[j]);
         if (v < N[i]) {
-          N[i] = v; bp[i] = j; bt[i] = 1; nLT[i] = tg; nLS[i] = G[i].t; nNM[i] = NM[j] + 1;
+          N[i] = v; bp[i] = j; bt[i] = 1; nLT[i] = tg; nLS[i] = G[i].t; nNM[i] = NM[j] + 1; nLB[i] = LB[j];
           let est = ds > 0 ? dp / ds : SPW[j];
           est = Math.max(SPW[j] * 0.6, Math.min(SPW[j] * 1.6, est));
           // a long gap is a pause, not a tempo change
@@ -208,20 +229,20 @@ export function align(S, notes, opts = {}) {
       }
     }
     const bt0 = G[bestJ].t;
-    for (let i = 0; i < NS; i++) {
+    if (real) for (let i = 0; i < NS; i++) {
       const dt = (G[i].t - bt0) / S.barLen;
       const jc = C.jump + 0.08 * Math.min(Math.abs(dt), 40);
       const v = best + jc + mc[i];
-      if (v < N[i]) { N[i] = v; bp[i] = bestJ; bt[i] = 2; nLT[i] = tg; nLS[i] = G[i].t; nSPW[i] = SPW[bestJ]; nNM[i] = 1; }
+      if (v < N[i]) { N[i] = v; bp[i] = bestJ; bt[i] = 2; nLT[i] = tg; nLS[i] = G[i].t; nSPW[i] = SPW[bestJ]; nNM[i] = 1; nLB[i] = tg; }
     }
-    back.push([bp, bt]); D = N; LT = nLT; LS = nLS; SPW = nSPW; NM = nNM;
+    back.push([bp, bt]); D = N; LT = nLT; LS = nLS; SPW = nSPW; NM = nNM; LB = nLB;
   }
   let end = 0; for (let i = 1; i < NS; i++) if (D[i] < D[end]) end = i;
   const path = new Array(P.length);
   let s = end;
   for (let g = P.length - 1; g >= 0; g--) {
     const [bp, bt] = back[g];
-    path[g] = { pg: g, sg: s, type: ['stay', 'adv', 'jump', 'start', 'merge'][bt[s]], from: bp[s] };
+    path[g] = { pg: g, sg: s, type: ['stay', 'adv', 'jump', 'start', 'merge', 'back'][bt[s]], from: bp[s] };
     s = bp[s];
   }
   return { P, path, cost: D[end] };
@@ -234,12 +255,12 @@ function pairNotes(S, P, path) {
   const extras = [], subs = [], jumps = [], skipped = [];
   const matched = new Map(); // ev.i -> perf note
   const restrikes = [];
-  let prevS = -1;
+  let prevS = -1, prevT = null;
   for (const step of path) {
     const pg = P[step.pg], sg = step.type === 'merge' ? { ev: [...G[step.sg - 1].ev, ...G[step.sg].ev] } : G[step.sg];
     if (step.type === 'merge') st[step.sg - 1] = { got: new Map() };
-    if (step.type === 'jump' || step.type === 'start') {
-      if (step.type === 'jump') jumps.push({ from: prevS, to: step.sg, t: pg.t });
+    if (step.type === 'jump' || step.type === 'start' || step.type === 'back') {
+      if (step.type !== 'start') jumps.push({ from: prevS, to: step.sg, t: pg.t, gap: prevT == null ? 0 : pg.t - prevT, local: step.type === 'back' });
     } else if (step.type === 'adv') {
       for (let k = step.from + 1; k < step.sg; k++) skipped.push(k);
     }
@@ -279,7 +300,18 @@ function pairNotes(S, P, path) {
       for (const n of fr) extras.push({ n, near: sg.ev[0], g: step.sg });
       for (const n of free) if (n.ghost && n.v > 0.2 && sg.ev.some((e) => e.p !== n.p && Math.abs(e.p - n.p) <= 2) && !sg.ev.some((e) => e.p === n.p)) extras.push({ n, near: sg.ev[0], g: step.sg, quiet: true });
     }
-    prevS = step.sg;
+    prevS = step.sg; prevT = pg.t;
+  }
+  // how much the playing after each jump actually agrees with where it jumped to
+  for (const j of jumps) {
+    const k = path.findIndex((st) => P[st.pg].t === j.t);
+    let support = 0;
+    for (let q = k; q >= 0 && q < path.length && q < k + 4; q++) {
+      if (q > k && (path[q].type === 'jump' || path[q].type === 'back')) break;
+      const set = new Set(G[path[q].sg].ev.map((e) => e.p));
+      support += P[path[q].pg].notes.filter((n) => !n.ghost && set.has(n.p)).length;
+    }
+    j.support = support;
   }
   // missing: score events in visited range not matched (skipped groups + partially matched groups)
   const visited = new Set(path.map((s) => s.sg));
@@ -301,7 +333,7 @@ function tempoModel(S, matched, path, P) {
     const gp = new Set(g.ev.map((e) => e.p));
     const ons = P[step.pg].notes.filter((n) => gp.has(n.p)).map((n) => n.on);
     if (!ons.length || g.ev.every((e) => e.grace)) continue;
-    pts.push({ ts: g.t, tp: ons.reduce((a, b) => a + b, 0) / ons.length, g, jump: step.type === 'jump' || step.type === 'start', pg: step.pg });
+    pts.push({ ts: g.t, tp: ons.reduce((a, b) => a + b, 0) / ons.length, g, jump: step.type === 'jump' || step.type === 'start' || step.type === 'back', pg: step.pg });
   }
   // split into continuous runs
   const runs = []; let cur = [];
@@ -350,8 +382,38 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
   out.coverage = { fromBar: firstG.bar, toBar: lastG.bar, fromU: firstG.ubar, toU: lastG.ubar, bars: visitedBars.size, startT: P[0].t, endT: P[P.length - 1].t };
 
   // --- jumps: restart / lost place / skipped repeat
+  // consecutive short back-jumps to the same spot = the same figure played several extra times
+  const reps = [];
   for (const j of pr.jumps) {
     if (j.from < 0) continue;
+    if (j.support < 3) { j.done = true; continue; } // a stray note is not a jump
+    const a = G[j.from], b = G[j.to];
+    // in tempo (no pause before going back) = an extra time through a figure; a pause = a restart
+    const ioi = Math.max(0.12, (G[Math.min(G.length - 1, j.from + 1)].t - a.t) * (S.score.nominalWholeSec));
+    if (b.t < a.t && (a.t - b.t) <= S.barLen * 1.05 && j.gap < Math.max(0.45, ioi * 2.2)) {
+      const last = reps[reps.length - 1];
+      if (last && last.to === j.to && last.from === j.from && j.t - last.t1 < 2.5) { last.n++; last.t1 = j.t; }
+      else reps.push({ ...j, n: 1, t1: j.t });
+      j.done = true;
+    }
+  }
+  for (const r of reps) {
+    const a = G[r.from], b = G[r.to];
+    let fig = G.slice(r.to, r.from + 1).map((g) => g.ev.filter((e) => e.h === 0)[0] || g.ev[0]).map((e) => noteName(e.p).replace(/\d+$/, ''));
+    let n = r.n;
+    // E–D♯–E–D♯ played once extra is E–D♯ played twice extra
+    for (let per = 1; per < fig.length; per++) {
+      if (fig.length % per === 0 && fig.every((x, i) => x === fig[i % per])) { n *= fig.length / per; fig = fig.slice(0, per); break; }
+    }
+    // name a back-and-forth figure from the note it starts on in the score (E–D♯, not D♯–E)
+    if (fig.length === 2) { const first = G.find((g) => g.ubar === b.ubar && g.ev.some((e) => noteName(e.p).replace(/\d+$/, '') === fig[0] || noteName(e.p).replace(/\d+$/, '') === fig[1])); const f0 = first && noteName((first.ev.find((e) => e.h === 0) || first.ev[0]).p).replace(/\d+$/, ''); if (f0 === fig[1]) fig = [fig[1], fig[0]]; }
+    const figTxt = fig.length <= 6 ? fig.join('–') : fig.slice(0, 5).join('–') + '…';
+    const times = n === 1 ? 'one extra time' : `${n} extra times`;
+    M.push(mk('repeated_fragment', { bar: b.bar, ubar: b.ubar, t: r.t, sev: TYPES.repeated_fragment.sev + (n > 1 ? 0.1 : 0), conf: 0.8, keys: G.slice(r.to, r.from + 1).flatMap((g) => g.ev.map((e) => e.k)),
+      text: `Bar ${b.bar}: you played the ${figTxt} figure ${times}. The notes were right; there were just too many of them. Count how many times the figure goes around before you move on.` }));
+  }
+  for (const j of pr.jumps) {
+    if (j.from < 0 || j.done) continue;
     const a = G[j.from], b = G[j.to];
     if (b.t < a.t) {
       const back = (a.t - b.t) / S.barLen;
@@ -612,9 +674,10 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
   }
 
   // --- touch: voicing (melody under accompaniment) and bumped notes
-  const lev = (n) => (n.db != null ? n.db + (60 - n.p) * -0.1 : 20 * Math.log10(n.v + 1e-3) * 2.5);
+  const lev = (n) => (n.db != null ? n.db : 20 * Math.log10(n.v + 1e-3) * 2.5);
   const ampBy = {}; // ubar -> {r:[], l:[]}
-  for (const e of S.ev) { const n = pr.matched.get(e.i); if (n && n.p === e.p) { const o = (ampBy[e.ubar] ||= { bar: e.bar, r: [], l: [], t: n.on }); (e.h === 0 ? o.r : o.l).push(lev(n)); } }
+  const solo = (e) => S.groups[e.gi].ev.every((x) => x.h === e.h);
+  for (const e of S.ev) { const n = pr.matched.get(e.i); if (n && n.p === e.p && solo(e)) { const o = (ampBy[e.ubar] ||= { bar: e.bar, r: [], l: [], t: n.on }); (e.h === 0 ? o.r : o.l).push(lev(n)); } }
   const med = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
   let vrun = [];
   const flushV = () => { if (vrun.length >= 4) M.push(mk('voicing', { bar: ampBy[vrun[0]].bar, ubar: vrun[0], t: ampBy[vrun[0]].t, conf: 0.55, text: `For ${vrun.length} bars starting at bar ${ampBy[vrun[0]].bar}, your left-hand accompaniment was as loud as the melody or louder. Let the right hand sing over it.` })); vrun = []; };
@@ -624,7 +687,7 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
   }
   flushV();
   {
-    const rh = S.ev.filter((e) => e.h === 0 && pr.matched.get(e.i)?.p === e.p);
+    const rh = S.ev.filter((e) => e.h === 0 && pr.matched.get(e.i)?.p === e.p && solo(e));
     for (let j = 0; j < rh.length; j++) {
       const e = rh[j], n = pr.matched.get(e.i);
       const nb = rh.slice(Math.max(0, j - 6), j + 7).filter((x) => x !== e).map((x) => lev(pr.matched.get(x.i)));
@@ -648,6 +711,52 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
       if (target[mark] - L > 0.35) M.push(mk('dynamics', { bar: ev[0].bar, ubar: ev[0].ubar, t: pr.matched.get(ev[0].i).on, conf: 0.65,
         text: `Bars ${ev[0].bar}–${ev[ev.length - 1].bar} are marked ${mark}; you played them closer to ${name(L)}.` }));
     }
+  }
+
+  // --- dynamic control (relative to the player's own range; no calibration needed)
+  {
+    const lv = [];
+    for (const e of S.ev) { const n = pr.matched.get(e.i); if (n && n.p === e.p && n.db != null && n.db > -100) lv.push({ e, n, L: lev(n) }); }
+    const pct = (a, q) => { const x = [...a].sort((u, v) => u - v); return x[Math.min(x.length - 1, Math.floor(q * x.length))]; };
+    const secOf = (bar) => SECTIONS.find((sec) => bar >= sec.from && bar <= sec.to);
+    const dyn = { notes: lv.length, sections: [] };
+    if (lv.length >= 20) {
+      const rh = lv.filter((x) => x.e.h === 0).map((x) => x.L);
+      dyn.range = pct(rh, 0.9) - pct(rh, 0.1);
+      // sections the player covered, with their typical loudness
+      const bySec = {};
+      for (const x of lv) { const sec = secOf(x.e.bar); if (sec) { const o = (bySec[sec.name + x.e.ubar] ||= { sec, ubar: x.e.ubar, L: [], bars: [] }); o.L.push(x.L); o.bars.push(x.e.bar); } }
+      const merged = [];
+      for (const v of Object.values(bySec).sort((a, b) => a.ubar - b.ubar)) { const l = merged[merged.length - 1]; if (l && l.sec === v.sec && v.ubar - l.lastU <= 1) { l.L.push(...v.L); l.bars.push(...v.bars); l.lastU = v.ubar; } else merged.push({ sec: v.sec, L: [...v.L], bars: [...v.bars], lastU: v.ubar, firstU: v.ubar }); }
+      dyn.sections = merged.filter((m) => m.L.length >= 12).map((m) => ({ name: m.sec.name, from: m.sec.from, to: m.sec.to, b0: Math.min(...m.bars), b1: Math.max(...m.bars), level: pct(m.L, 0.5), cal: opts.vol && opts.vol.loud > opts.vol.soft + 3 ? Math.max(0, Math.min(1, (pct(m.L, 0.5) - opts.vol.soft) / (opts.vol.loud - opts.vol.soft))) : null }));
+      const t0 = lv[0].n.on;
+      if (dyn.range < 5 && rh.length >= 30) M.push(mk('flat_dynamics', { bar: lv[0].e.bar, ubar: lv[0].e.ubar, t: t0, conf: 0.6,
+        text: `Almost everything came out at one volume: only about ${dyn.range.toFixed(0)} dB between your softer and louder notes. Für Elise needs contrast. Keep the opening theme quiet and give the louder passages real weight.` }));
+      const A = dyn.sections.filter((x) => x.name.startsWith('A')), Cs = dyn.sections.filter((x) => x.name.startsWith('C'));
+      if (A.length && Cs.length && Cs[0].level - A[0].level < 2) M.push(mk('section_contrast', { bar: Cs[0].from, ubar: lv.find((x) => x.e.bar >= Cs[0].from)?.e.ubar, t: lv.find((x) => x.e.bar >= Cs[0].from)?.n.on, conf: 0.6,
+        text: `The stormy section from bar ${Cs[0].from} came out ${Cs[0].level <= A[0].level ? 'no louder than' : 'barely louder than'} the opening theme. Pianists generally play the theme quietly and let this section build to forte.` }));
+      // E–D♯ ripple: both notes should be the same, quiet level
+      const eL = lv.filter((x) => x.e.h === 0 && x.e.p === 76 && (x.e.nextSame?.p === 75 || x.e.prevSame?.p === 75)).map((x) => x.n.db);
+      const dL = lv.filter((x) => x.e.h === 0 && x.e.p === 75).map((x) => x.n.db);
+      if (eL.length >= 6 && dL.length >= 6) {
+        const diff = pct(eL, 0.5) - pct(dL, 0.5) - 0.1; // pitch tilt between E and D♯ is negligible
+        if (Math.abs(diff) > 4.5) { const x = lv.find((x) => x.e.p === 75); M.push(mk('uneven_volume', { bar: x.e.bar, ubar: x.e.ubar, t: x.n.on, conf: 0.6,
+          text: `In the E–D♯ figure the ${diff > 0 ? 'D♯' : 'E'} came out about ${Math.abs(diff).toFixed(0)} dB softer than the ${diff > 0 ? 'E' : 'D♯'}. Aim for an even, quiet ripple: keep the hand still and let both fingers drop the same distance.` })); }
+      }
+      // phrase endings landing harder than the notes leading into them
+      const rhl = lv.filter((x) => x.e.h === 0);
+      const heavy = [];
+      for (let i = 4; i < rhl.length; i++) {
+        const x = rhl[i];
+        if (x.e.d < 0.125 || rhl[i - 1].e.d > 0.0625) continue; // a longer note after a run of sixteenths
+        if (S.groups[x.e.gi].ev.some((e) => e.h === 1)) continue; // struck with the left hand: can't separate the two
+        const before = rhl.slice(i - 4, i).map((y) => y.L);
+        if (x.L - pct(before, 0.5) > 4) heavy.push(x);
+      }
+      if (heavy.length >= 2) M.push(mk('heavy_ending', { bar: heavy[0].e.bar, ubar: heavy[0].e.ubar, t: heavy[0].n.on, conf: 0.6, keys: heavy.slice(0, 6).map((x) => x.e.k),
+        text: `You landed on the long notes that end phrases (bar${heavy.length > 1 ? 's' : ''} ${[...new Set(heavy.map((x) => x.e.bar))].slice(0, 4).join(', ')}) louder than the run leading into them. Let the phrase fall away: lighten the arm as you arrive.` }));
+    }
+    out.dyn = dyn;
   }
 
   // de-duplicate by (type, ubar)
@@ -695,27 +804,21 @@ export function loopWindow(S, ubar) {
 }
 
 // ---------- loudness of each note, measured from the audio (relative dB) ----------
+// The energy a strike adds: short-time power just after the onset minus just before it, on a
+// gently high-passed signal (so bass doesn't dominate). Notes struck together share a level.
 export function measureLevels(audio, sr, notes, cents = 0) {
-  const N = 2048, win = new Float32Array(N);
-  for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (N - 1));
-  const re = new Float64Array(N), im = new Float64Array(N);
-  const bins = (start, f0s) => {
-    // Goertzel at a few frequencies (cheap, no full FFT)
-    const out = [];
-    for (const f of f0s) {
-      const k = Math.round((f * N) / sr); if (k <= 0 || k >= N / 2) { out.push(0); continue; }
-      const w = (2 * Math.PI * k) / N, c = 2 * Math.cos(w);
-      let s0 = 0, s1 = 0, s2 = 0;
-      for (let i = 0; i < N; i++) { const x = (audio[start + i] || 0) * win[i]; s0 = x + c * s1 - s2; s2 = s1; s1 = s0; }
-      out.push(Math.sqrt(s1 * s1 + s2 * s2 - c * s1 * s2));
-    }
-    return out;
+  const pw = (a, b) => {
+    a = Math.max(1, a); b = Math.min(audio.length, b); if (b <= a) return 0;
+    let e = 0; for (let i = a; i < b; i++) { const x = audio[i] - 0.9 * audio[i - 1]; e += x * x; } return e / (b - a);
   };
   for (const n of notes) {
-    const f0 = 440 * 2 ** ((n.p - 69) / 12 + cents / 1200);
-    const fs = [f0, 2 * f0, 3 * f0].filter((f) => f < sr / 2 - 200);
-    const post = bins(Math.max(0, Math.round((n.on + 0.02) * sr)), fs).reduce((a, b) => a + b, 0);
-    n.db = 20 * Math.log10(post + 1e-6);
+    const o = Math.round(n.on * sr);
+    const post = pw(o + Math.round(0.005 * sr), o + Math.round(0.05 * sr));
+    const pre = pw(o - Math.round(0.045 * sr), o - Math.round(0.005 * sr));
+    // undo the high-pass's tilt at this note's pitch so high notes don't read louder than they are
+    const w = (2 * Math.PI * 440 * 2 ** ((n.p - 69) / 12 + cents / 1200)) / sr;
+    const tilt = 20 * Math.log10(Math.hypot(1 - 0.9 * Math.cos(w), 0.9 * Math.sin(w)));
+    n.db = 10 * Math.log10(Math.max(post - pre, post * 0.1) + 1e-12) + 100 - tilt;
   }
   return notes;
 }

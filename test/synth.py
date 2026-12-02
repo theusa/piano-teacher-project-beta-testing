@@ -94,6 +94,21 @@ def scenario(name, seconds_limit=None):
             keep.append(n)
         notes = keep + notes[len(ev):]
         truth.append(('lost_place', 'skip u25-26'))
+    if name.startswith('extratrill'):
+        extra = int(name[-1])  # how many extra E-D# pairs after bar 13's figure
+        ev = [e for e in EV if e[7] <= 24]
+        notes = perform(ev)
+        # the last D#5 of unfolded bar 21 (display 13), then bar 14 starts with E5
+        k = max(i for i, e in enumerate(ev) if e[7] == 21 and e[1] == 75)
+        t = notes[k]['on']; ioi = 0.0625 * 3.2
+        add = []
+        for r in range(extra):
+            add += [dict(notes[k - 1], on=t + ioi * (2 * r + 1)), dict(notes[k], on=t + ioi * (2 * r + 2))]
+        shift = ioi * 2 * extra
+        for n, e in zip(notes, ev):
+            if n['on'] > t + 0.01: n['on'] += shift
+        notes += add
+        truth.append(('repeated E-D# extra times', extra, 'after bar 13'))
     if name == 'clean':
         pass
     elif name == 'mistakes':

@@ -8,7 +8,7 @@ import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, 
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
 
@@ -476,10 +476,11 @@ async function reportTake(take, { live }) {
       b.appendChild(item);
     });
   }
-  const others = confident.filter((m) => !pri.some((p) => p.items.includes(m)) && m.type !== 'skipped_repeat');
+  const others = confident.filter((m) => !pri.some((p) => p.items.includes(m)) && m.type !== 'skipped_repeat' && m.cat !== 'touch');
   if (others.length) b.appendChild(detailsList(`Also noticed (${others.length})`, others));
   const unsure = stillUnsure(take);
   if (unsure.length) b.appendChild(detailsList(`Not sure, I may have misheard (${unsure.length})`, unsure));
+  b.appendChild(dynamicsBlock(take));
   const good = goodNews(take);
   if (good) { const g = el('div', 'good'); g.textContent = good; b.appendChild(g); }
   card.appendChild(actionsRow([{ label: 'Play again', primary: true, fn: () => listen() }]));
@@ -489,6 +490,31 @@ async function reportTake(take, { live }) {
   summary.textContent = text;
   app.chat.push({ role: 'assistant', content: text });
   say(text);
+}
+
+// Dynamics, always shown: how loud each section was, and what to do about it
+function dynamicsBlock(take) {
+  const d = el('div', 'dyn');
+  d.appendChild(el('div', 'h', 'Dynamics'));
+  const dyn = take.dyn;
+  const finds = take.mistakes.filter((m) => m.cat === 'touch' && m.conf >= 0.55);
+  if (!dyn || !dyn.sections?.length) { d.appendChild(el('p', 'muted', 'Not enough clean notes to judge loudness on this take.')); return d; }
+  const cal = dyn.sections[0].cal != null;
+  const names = (L) => (L < 0.2 ? 'pp' : L < 0.38 ? 'p' : L < 0.52 ? 'mp' : L < 0.7 ? 'mf' : L < 0.88 ? 'f' : 'ff');
+  const lo = Math.min(...dyn.sections.map((x) => x.level)) - 4, hi = Math.max(...dyn.sections.map((x) => x.level)) + 4;
+  for (const sec of dyn.sections) {
+    const row = el('div', 'dynrow');
+    const seen = dyn.sections.filter((x) => x.name === sec.name && x.b0 === sec.b0).indexOf(sec);
+    row.appendChild(el('span', 'dn', `${sec.name}, bars ${sec.b0}–${sec.b1}${dyn.sections.filter((x) => x.name === sec.name && x.b0 === sec.b0).length > 1 ? (seen ? ' (repeat)' : '') : ''}`));
+    const bar = el('span', 'db'); const fill = el('i'); fill.style.width = Math.round(cal ? sec.cal * 100 : ((sec.level - lo) / Math.max(1, hi - lo)) * 100) + '%'; bar.appendChild(fill); row.appendChild(bar);
+    row.appendChild(el('span', 'dv', cal ? names(sec.cal) : ''));
+    d.appendChild(row);
+  }
+  if (dyn.range != null) d.appendChild(el('p', 'muted', `Range from your softer to louder right-hand notes: about ${Math.round(dyn.range)} dB.`));
+  for (const m of finds) { const p = el('p', '', m.text); p.onclick = () => markTake(app.take, m); d.appendChild(p); }
+  if (!finds.length) d.appendChild(el('p', '', 'No dynamic problems stood out.'));
+  if (!cal) d.appendChild(actionsRow([{ label: 'Set up loudness to judge pp and ff', fn: () => $('#calDlg').showModal() }]));
+  return d;
 }
 
 function detailsList(title, ms) {
@@ -811,6 +837,9 @@ function saveTake() {
 
 // ---------- boot ----------
 async function boot() {
+  // 0.5 fixed repeats being misread as wrong notes: forget wrong-note history recorded before that
+  if ((store.get('ver', '0') || '0') < '0.5') store.set('ctx', {});
+  store.set('ver', VERSION);
   app.dev = /[?&#]dev\b/.test(location.href) || store.get('dev', false);
   document.body.classList.toggle('dev', app.dev);
   $('#ver').textContent = 'v' + VERSION;
