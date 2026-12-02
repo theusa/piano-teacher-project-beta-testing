@@ -47,6 +47,9 @@ main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(340px,440px);gri
 .barstart{fill:none;stroke:#1f9d55;stroke-width:.35;stroke-dasharray:1 .6}
 #startChip{position:absolute;left:50%;transform:translateX(-50%);bottom:14px;display:flex;gap:6px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:99px;padding:5px 6px 5px 14px;box-shadow:0 6px 20px #0002;font-size:14px;z-index:3;white-space:nowrap}
 #startChip b{font-weight:600}
+.dynmark{font:italic 700 3.2px Newsreader,Georgia,serif;fill:#1f56c4}
+.dynmark.ed{fill:currentColor;opacity:.0}
+#markSel{min-height:36px;padding:0 8px}
 .cal{border-top:1px solid var(--line);padding:12px 0}
 .cal h3{margin:0 0 4px;font:600 17px/1.2 Newsreader,Georgia,serif}
 .cal .res{font-size:15px;margin:8px 0 0;color:var(--ink)}
@@ -154,12 +157,12 @@ body.dev #dev{display:flex}
   <span class="by">Beethoven, WoO 59 · your piano coach</span>
   <span class="sp"></span>
   <button class="ib" id="pieces" type="button" aria-label="Pieces"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/></svg><span class="lbl">Pieces</span></button>
-  <button class="ib" id="gear" type="button" aria-label="When to stop me"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="lbl">When to stop me</span></button>
+  <button class="ib" id="gear" type="button" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="lbl">Settings</span></button>
 </header>
 <main>
   <section id="scoreWrap" aria-label="Score">
     <div id="score"></div>
-    <div id="startChip" hidden><span id="startLabel"></span><button class="btn primary" id="startHere" type="button">Start here</button><button class="btn" id="startAuto" type="button" aria-label="Back to automatic">Auto</button></div>
+    <div id="startChip" hidden><span id="startLabel"></span><button class="btn primary" id="startHere" type="button">Start here</button><button class="btn" id="startAuto" type="button" aria-label="Back to automatic">Auto</button><select id="markSel" class="btn" aria-label="Dynamic marking for this bar"><option value="">Dynamic…</option><option>pp</option><option>p</option><option>mp</option><option>mf</option><option>f</option><option>ff</option><option value="-">Remove mine</option></select></div>
     <div id="dev"><span id="devStats">Developer view</span><button class="btn" id="saveTake" type="button">Save last take</button><span id="ver"></span></div>
     <div class="legend"><span><i style="background:var(--red)"></i>Mistake</span><span><i style="background:#e08a1e"></i>Missed</span><span><i style="background:#1f56c4"></i>Fixed / playing</span></div>
   </section>
@@ -180,12 +183,14 @@ body.dev #dev{display:flex}
 </main>
 
 <dialog id="settings"><div class="dlg">
-  <h2>When should I stop you?</h2>
-  <p>Big mistakes stop you mid-piece. Everything else waits for the end.</p>
+  <h2>Settings</h2>
+  <p>When should I stop you? Big mistakes stop you mid-piece; everything else waits for the end.</p>
   <div class="seg" id="level"><button type="button" data-v="strict">Strict</button><button type="button" data-v="balanced">Balanced</button><button type="button" data-v="flow">Let me play</button></div>
   <p id="levelNote"></p>
   <div id="cats"></div>
-  <div class="row"><span>Your piano<span class="hint" id="pianoStatus">Standard tuning, loudness not set</span></span><button class="btn" id="openCal" type="button">Set up</button></div>
+  <div class="row"><span>Soft &amp; loud<span class="hint" id="volStatus">Not calibrated</span></span><button class="btn primary" id="openVol" type="button">Calibrate soft &amp; loud</button></div>
+  <div class="row"><span>Tuning<span class="hint" id="pianoStatus">Standard pitch</span></span><button class="btn" id="openCal" type="button">Quick tune</button></div>
+  <div class="row"><span>Dynamic markings<span class="hint" id="marksStatus">Tap a bar in the score to add your own</span></span><button class="btn" id="clearMarks" type="button">Clear mine</button></div>
   <div class="row"><label for="stopSound">Chime when I should stop <span class="hint">for when you're reading your own music</span></label><input type="checkbox" id="stopSound"></div>
   <div id="aiRow">
     <div class="row"><label for="apiKey">Anthropic API key <span class="hint">for the chat; stays in this browser</span></label></div>
@@ -198,19 +203,19 @@ body.dev #dev{display:flex}
 </div></dialog>
 
 <dialog id="calDlg"><div class="dlg">
-  <h2>Set up for your piano</h2>
-  <p>Put your device where it will sit while you practice, then do these once. It takes under a minute.</p>
-  <div class="cal">
-    <h3>1. Tuning</h3>
+  <h2 id="calTitle">Set up for your piano</h2>
+  <p>Put your device exactly where it will sit while you practice. Moving it, or switching pianos or rooms, changes what soft and loud sound like, so calibrate again.</p>
+  <div class="cal" id="calTuneSec">
+    <h3>Tuning</h3>
     <p>Play the A above middle C and hold it with the pedal for 3 seconds.</p>
     <div class="actions"><button class="btn primary" id="calTune" type="button">Listen for the A</button><button class="btn" id="calTuneReset" type="button">Standard pitch</button></div>
     <div class="meter"><i id="meterTune"></i></div>
     <p class="res" id="tuneRes"></p>
   </div>
-  <div class="cal">
-    <h3>2. Soft and loud</h3>
-    <p>So I know what pp and ff sound like on this piano from where your device sits.</p>
-    <div class="actions"><button class="btn primary" id="calSoft" type="button">Play softly (5 s)</button><button class="btn primary" id="calLoud" type="button">Play loudly (5 s)</button></div>
+  <div class="cal" id="calVolSec">
+    <h3>Soft and loud</h3>
+    <p>Play a few bars of the opening as softly as you can while still sounding every note (your pp), then a few bars as loudly as you would play forte (your ff). I'll place every dynamic between those two.</p>
+    <div class="actions"><button class="btn primary" id="calSoft" type="button">Record my pp (5 s)</button><button class="btn primary" id="calLoud" type="button">Record my ff (5 s)</button></div>
     <div class="meter"><i id="meterVol"></i></div>
     <p class="res" id="volRes"></p>
   </div>

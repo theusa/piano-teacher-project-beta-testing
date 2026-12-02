@@ -1,6 +1,19 @@
 // Für Elise feedback engine: align transcribed notes to the score, then explain mistakes by core cause.
 // Pure functions; used by the browser app and the Node test harness.
 
+// Dynamic markings in force: the edition's, overridden by the player's own (bar -> mark).
+export function dynamicMarks(S, user = {}) {
+  const byBar = {};
+  for (const [t, mark] of S.score.dynamics || []) { const g = S.groups.find((g) => g.t >= t - 1e-6); if (g) byBar[g.bar] = { mark, user: false }; }
+  for (const [bar, mark] of Object.entries(user || {})) { if (mark) byBar[+bar] = { mark, user: true }; else delete byBar[+bar]; }
+  const bars = Object.keys(byBar).map(Number).sort((a, b) => a - b);
+  return bars.map((bar, i) => {
+    const sec = SECTIONS.find((s) => bar >= s.from && bar <= s.to);
+    const next = bars[i + 1] ?? 1e9;
+    return { from: bar, to: Math.min(next - 1, sec ? sec.to : next - 1), mark: byBar[bar].mark, user: byBar[bar].user };
+  });
+}
+
 // Für Elise's sections (printed bar numbers)
 export const SECTIONS = [
   { name: 'A theme', from: 1, to: 22 }, { name: 'B section (F major)', from: 23, to: 37 }, { name: 'A theme (return)', from: 38, to: 58 },
@@ -697,26 +710,48 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
   }
 
   // --- dynamics against the score's markings, using this piano's calibrated soft/loud levels
+  // Each marking holds until the next one, or to the end of its section if nothing follows.
+  // Levels are placed on the soft→loud scale this player calibrated for this piano and microphone.
   if (opts.vol && opts.vol.loud > opts.vol.soft + 3) {
-    const target = { pp: 0.1, p: 0.3, mp: 0.45, mf: 0.6, f: 0.8, ff: 0.95 };
-    const name = (L) => (L < 0.2 ? 'pp' : L < 0.38 ? 'p' : L < 0.52 ? 'mp' : L < 0.7 ? 'mf' : L < 0.88 ? 'f' : 'ff');
-    for (const [t0, mark] of S.score.dynamics || []) {
-      if (target[mark] == null) continue;
-      const ev = S.ev.filter((e) => e.h === 0 && e.t >= t0 - 1e-6 && e.t < t0 + S.barLen * 8 && pr.matched.get(e.i)?.p === e.p);
-      if (ev.length < 6) continue;
-      const Ls = ev.map((e) => (pr.matched.get(e.i).db - opts.vol.soft) / (opts.vol.loud - opts.vol.soft)).sort((a, b) => a - b);
-      const L = Ls[Ls.length >> 1];
-      if (L - target[mark] > 0.3) M.push(mk('dynamics', { bar: ev[0].bar, ubar: ev[0].ubar, t: pr.matched.get(ev[0].i).on, conf: 0.65,
-        text: `Bars ${ev[0].bar}–${ev[ev.length - 1].bar} are marked ${mark}; you played them closer to ${name(L)} for this piano. Play from the surface of the keys with less arm weight.` }));
-      if (target[mark] - L > 0.35) M.push(mk('dynamics', { bar: ev[0].bar, ubar: ev[0].ubar, t: pr.matched.get(ev[0].i).on, conf: 0.65,
-        text: `Bars ${ev[0].bar}–${ev[ev.length - 1].bar} are marked ${mark}; you played them closer to ${name(L)}.` }));
+    const target = { pp: 0.08, p: 0.28, mp: 0.45, mf: 0.6, f: 0.78, ff: 0.95 };
+    const name = (L) => (L < 0.18 ? 'pp' : L < 0.37 ? 'p' : L < 0.52 ? 'mp' : L < 0.69 ? 'mf' : L < 0.87 ? 'f' : 'ff');
+    const marks = dynamicMarks(S, opts.marks);
+    const lvOf = (e) => { const n = pr.matched.get(e.i); return n && n.p === e.p && n.db > -100 ? (n.db - opts.vol.soft) / (opts.vol.loud - opts.vol.soft) : null; };
+    // judge each 2-bar stretch of the playthrough against the marking in force there
+    const chunks = {};
+    for (const e of S.ev) {
+      const L = lvOf(e); if (L == null) continue;
+      const m = marks.find((x) => e.bar >= x.from && e.bar <= x.to); if (!m) continue;
+      const key = m.from + '|' + Math.floor((e.ubar - 1) / 2);
+      (chunks[key] ||= { m, es: [], Ls: [] }).es.push(e); chunks[key].Ls.push(L);
+    }
+    const off = Object.values(chunks).filter((c) => c.Ls.length >= 5).map((c) => {
+      const L = [...c.Ls].sort((x, y) => x - y)[c.Ls.length >> 1];
+      return { ...c, L, d: L - target[c.m.mark] };
+    }).sort((x, y) => x.es[0].t - y.es[0].t);
+    // join neighbouring stretches that miss the same way
+    const runs = [];
+    for (const c of off) {
+      const bad = Math.abs(c.d) > (c.d > 0 ? 0.27 : 0.3);
+      const last = runs[runs.length - 1];
+      if (bad && last && last.m === c.m && Math.sign(last.d) === Math.sign(c.d) && c.es[0].ubar - last.lastU <= 3) { last.cs.push(c); last.lastU = c.es[c.es.length - 1].ubar; last.d = Math.max(Math.abs(last.d), Math.abs(c.d)) * Math.sign(c.d); }
+      else if (bad) runs.push({ m: c.m, d: c.d, cs: [c], lastU: c.es[c.es.length - 1].ubar });
+    }
+    for (const r of runs) {
+      const es = r.cs.flatMap((c) => c.es), Ls = r.cs.flatMap((c) => c.Ls).sort((x, y) => x - y), L = Ls[Ls.length >> 1];
+      const b0 = Math.min(...es.map((e) => e.bar)), b1 = Math.max(...es.map((e) => e.bar));
+      const first = es.reduce((a, e) => (e.t < a.t ? e : a));
+      const loud = r.d > 0, big = Math.abs(r.d) > 0.45;
+      M.push(mk('dynamics', { bar: b0, ubar: first.ubar, t: pr.matched.get(first.i).on, conf: 0.7, sev: big ? 0.5 : 0.35, keys: es.slice(0, 8).map((e) => e.k),
+        text: `Bar${b0 === b1 ? '' : 's'} ${b0}${b0 === b1 ? '' : '–' + b1} ${b0 === b1 ? 'is' : 'are'} marked ${r.m.mark}${r.m.user ? ' (your marking)' : ''}; you played ${loud ? 'too loud, about' : 'too soft, about'} ${name(L)} on this piano. ` +
+          (loud ? 'Play closer to the keys with less arm weight.' : 'Use more arm weight and let the sound carry.') }));
     }
   }
 
   // --- dynamic control (relative to the player's own range; no calibration needed)
   {
     const lv = [];
-    for (const e of S.ev) { const n = pr.matched.get(e.i); if (n && n.p === e.p && n.db != null && n.db > -100) lv.push({ e, n, L: lev(n) }); }
+    for (const e of S.ev) { const n = pr.matched.get(e.i); if (n && n.p === e.p && !n.ghost && n.db != null && n.db > -100) lv.push({ e, n, L: lev(n) }); }
     const pct = (a, q) => { const x = [...a].sort((u, v) => u - v); return x[Math.min(x.length - 1, Math.floor(q * x.length))]; };
     const secOf = (bar) => SECTIONS.find((sec) => bar >= sec.from && bar <= sec.to);
     const dyn = { notes: lv.length, sections: [] };
@@ -740,7 +775,7 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
       const dL = lv.filter((x) => x.e.h === 0 && x.e.p === 75).map((x) => x.n.db);
       if (eL.length >= 6 && dL.length >= 6) {
         const diff = pct(eL, 0.5) - pct(dL, 0.5) - 0.1; // pitch tilt between E and D♯ is negligible
-        if (Math.abs(diff) > 4.5) { const x = lv.find((x) => x.e.p === 75); M.push(mk('uneven_volume', { bar: x.e.bar, ubar: x.e.ubar, t: x.n.on, conf: 0.6,
+        if (Math.abs(diff) > 5) { const x = lv.find((x) => x.e.p === 75); M.push(mk('uneven_volume', { bar: x.e.bar, ubar: x.e.ubar, t: x.n.on, conf: 0.6,
           text: `In the E–D♯ figure the ${diff > 0 ? 'D♯' : 'E'} came out about ${Math.abs(diff).toFixed(0)} dB softer than the ${diff > 0 ? 'E' : 'D♯'}. Aim for an even, quiet ripple: keep the hand still and let both fingers drop the same distance.` })); }
       }
       // phrase endings landing harder than the notes leading into them
@@ -812,9 +847,14 @@ export function measureLevels(audio, sr, notes, cents = 0) {
     let e = 0; for (let i = a; i < b; i++) { const x = audio[i] - 0.9 * audio[i - 1]; e += x * x; } return e / (b - a);
   };
   for (const n of notes) {
-    const o = Math.round(n.on * sr);
-    const post = pw(o + Math.round(0.005 * sr), o + Math.round(0.05 * sr));
-    const pre = pw(o - Math.round(0.045 * sr), o - Math.round(0.005 * sr));
+    // the transcriber's onset can be off by a few tens of ms (more for soft notes): find the
+    // actual attack nearby, where the energy jumps most
+    let post = 0, pre = 0, best = -1;
+    for (let d = -0.06; d <= 0.04001; d += 0.005) {
+      const o = Math.round((n.on + d) * sr);
+      const a = pw(o + Math.round(0.005 * sr), o + Math.round(0.05 * sr)), b = pw(o - Math.round(0.045 * sr), o - Math.round(0.005 * sr));
+      if (a - b > best) { best = a - b; post = a; pre = b; }
+    }
     // undo the high-pass's tilt at this note's pitch so high notes don't read louder than they are
     const w = (2 * Math.PI * 440 * 2 ** ((n.p - 69) / 12 + cents / 1200)) / sr;
     const tilt = 20 * Math.log10(Math.hypot(1 - 0.9 * Math.cos(w), 0.9 * Math.sin(w)));

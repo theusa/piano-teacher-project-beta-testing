@@ -38,7 +38,7 @@ def render(notes, total=None):
     ir[0] = 1
     y = fftconvolve(y, ir)[:len(y)]
     y += rng.normal(0, 0.003, len(y))  # room noise
-    y /= np.abs(y).max() * 1.1
+    y /= (float(__import__('os').environ['FIXGAIN']) if __import__('os').environ.get('FIXGAIN') else np.abs(y).max() * 1.1)
     return y
 
 def perform(events, sec_per_whole=3.2, jitter=0.012):

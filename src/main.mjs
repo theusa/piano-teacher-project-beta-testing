@@ -3,12 +3,12 @@ import { BasicPitch, outputToNotesPoly, addPitchBendsToNoteEvents, noteFramesToT
 import * as tf from '@tensorflow/tfjs';
 import { LiveListener, warmUp, encodeWav } from './live.mjs';
 import { pickLiveStop, liveBreakdown } from './engine.mjs';
-import { measureHeldNote, estimateTuning, shiftPitch } from './engine.mjs';
+import { measureHeldNote, estimateTuning, shiftPitch, dynamicMarks } from './engine.mjs';
 import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, TYPES, CATS, LEVELS, noteName } from './engine.mjs';
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
 
@@ -163,7 +163,7 @@ async function handleFile(file, phrase) {
 }
 
 function analysisOpts() {
-  const o = { vol: app.settings.vol };
+  const o = { vol: app.settings.vol, marks: store.get('marks', {}) };
   if (app.startBar) o.startTimes = app.S.groups.filter((g) => g.bar === app.startBar).map((g) => g.t);
   return o;
 }
@@ -226,7 +226,7 @@ function liveCheck(T) {
     if (recent.length < 4) return;
     // where should this window start in the score? where we last placed the player at that moment,
     // or, at the beginning of the take, the bar they chose
-    const opts = { vol: app.settings.vol };
+    const opts = { vol: app.settings.vol, marks: store.get('marks', {}) };
     const w0 = recent[0].on;
     const known = live.track.filter((x) => x.t <= w0 + 0.05);
     if (known.length) { opts.startTimes = [known[known.length - 1].st]; opts.priorCost = 4; }
@@ -507,13 +507,16 @@ function dynamicsBlock(take) {
     const seen = dyn.sections.filter((x) => x.name === sec.name && x.b0 === sec.b0).indexOf(sec);
     row.appendChild(el('span', 'dn', `${sec.name}, bars ${sec.b0}–${sec.b1}${dyn.sections.filter((x) => x.name === sec.name && x.b0 === sec.b0).length > 1 ? (seen ? ' (repeat)' : '') : ''}`));
     const bar = el('span', 'db'); const fill = el('i'); fill.style.width = Math.round(cal ? sec.cal * 100 : ((sec.level - lo) / Math.max(1, hi - lo)) * 100) + '%'; bar.appendChild(fill); row.appendChild(bar);
+    const mk = dynamicMarks(app.S, store.get('marks', {})).find((m) => sec.b0 >= m.from && sec.b0 <= m.to);
     row.appendChild(el('span', 'dv', cal ? names(sec.cal) : ''));
+    row.title = mk ? `Marked ${mk.mark}` : '';
+    if (mk) row.querySelector('.dn').textContent += ` · marked ${mk.mark}`;
     d.appendChild(row);
   }
   if (dyn.range != null) d.appendChild(el('p', 'muted', `Range from your softer to louder right-hand notes: about ${Math.round(dyn.range)} dB.`));
   for (const m of finds) { const p = el('p', '', m.text); p.onclick = () => markTake(app.take, m); d.appendChild(p); }
   if (!finds.length) d.appendChild(el('p', '', 'No dynamic problems stood out.'));
-  if (!cal) d.appendChild(actionsRow([{ label: 'Set up loudness to judge pp and ff', fn: () => $('#calDlg').showModal() }]));
+  if (!cal) d.appendChild(actionsRow([{ label: 'Calibrate soft & loud to check pp and f', fn: () => openCal('vol') }]));
   return d;
 }
 
@@ -704,7 +707,10 @@ function renderSettings() {
   $('#speak').checked = !!app.settings.speak;
   $('#stopSound').checked = app.settings.stopSound !== false;
   const t = app.settings.tune?.cents, v = app.settings.vol;
-  $('#pianoStatus').textContent = (t ? `${Math.abs(t)} cents ${t < 0 ? 'flat' : 'sharp'}` : 'Standard tuning') + ' · ' + (v?.soft != null && v?.loud != null ? 'loudness set' : 'loudness not set');
+  $('#pianoStatus').textContent = t ? `${Math.abs(t)} cents ${t < 0 ? 'flat' : 'sharp'}, corrected` : 'Standard pitch';
+  $('#volStatus').textContent = v?.soft != null && v?.loud != null ? `Calibrated ${when(v.at)} · ${Math.round(v.loud - v.soft)} dB between your pp and ff` : 'Not calibrated: I can\'t tell pp from ff yet';
+  const mine = Object.keys(store.get('marks', {})).length;
+  $('#marksStatus').textContent = mine ? `${mine} of your own, plus the edition's pp at bar 1` : "The edition's pp at bar 1. Tap a bar in the score to add your own";
   $('#tuneRes').textContent = app.settings.tune ? describeTune(t) : '';
   $('#apiKey').value = app.settings.apiKey || '';
   $('#model').value = app.settings.model || 'claude-sonnet-5-5';
@@ -737,6 +743,18 @@ async function recordClip(seconds, meter) {
   if (meter) meter.style.width = '0%';
   return audio;
 }
+function when(ts) {
+  if (!ts) return 'earlier';
+  const d = new Date(ts), now = new Date();
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return d.toDateString() === now.toDateString() ? `today at ${time}` : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} at ${time}`;
+}
+function openCal(which) {
+  $('#settings').close?.();
+  $('#calTuneSec').hidden = which === 'vol'; $('#calVolSec').hidden = which === 'tune';
+  $('#calTitle').textContent = which === 'vol' ? 'Calibrate soft & loud' : which === 'tune' ? 'Quick tune' : 'Set up for your piano';
+  $('#calDlg').showModal();
+}
 function describeTune(c) {
   if (c == null) return 'Standard pitch (A = 440 Hz).';
   const a = Math.abs(c);
@@ -765,11 +783,11 @@ async function calVol(which) {
     const dbs = notes.map((n) => n.db).filter((x) => x > -100).sort((a, b) => a - b);
     if (dbs.length < 4) { $('#volRes').textContent = "I didn't hear enough notes. Play a few bars, then try again."; return; }
     const v = (app.settings.vol ||= {});
-    v[which] = dbs[dbs.length >> 1]; saveSettings();
+    v[which] = dbs[dbs.length >> 1]; v.at = Date.now(); saveSettings();
     if (v.soft != null && v.loud != null) {
       const range = v.loud - v.soft;
-      $('#volRes').textContent = range < 6 ? `Soft and loud only differ by ${range.toFixed(0)} dB from here. Move the device closer to the piano, or play the soft one softer, and redo both.` : `Set: ${range.toFixed(0)} dB between your soft and your loud. I'll judge dynamics against that.`;
-    } else $('#volRes').textContent = which === 'soft' ? 'Soft level saved. Now play loudly.' : 'Loud level saved. Now play softly.';
+      $('#volRes').textContent = range < 6 ? `Your pp and ff only differ by ${range.toFixed(0)} dB from here. Move the device closer to the piano, or play the soft one softer, and record both again.` : range < 0 ? 'Your pp came out louder than your ff. Record both again.' : `Calibrated: ${range.toFixed(0)} dB between your pp and your ff. From now on I'll tell you when a passage doesn't match its marking.`;
+    } else $('#volRes').textContent = which === 'soft' ? 'Your pp is saved. Now record your ff.' : 'Your ff is saved. Now record your pp.';
     renderSettings();
   } catch (e) { console.error(e); $('#volRes').textContent = "I couldn't use the microphone. Allow microphone access and try again."; }
   finally { b.disabled = false; b.textContent = label; }
@@ -780,7 +798,7 @@ function suggestTuning(take) {
   app.tuneSuggested = true;
   const est = cents() + r;
   coach(`Your piano sounds about ${Math.abs(Math.round(est))} cents ${est < 0 ? 'flat' : 'sharp'} compared to what I'm assuming. That makes some right notes sound wrong to me. Run a quick tune so I hear it correctly.`, {
-    actions: [{ label: 'Quick tune', primary: true, fn: () => $('#calDlg').showModal() },
+    actions: [{ label: 'Quick tune', primary: true, fn: () => openCal('vol') },
       ...(Math.abs(est) <= 45 ? [{ label: `Use ${Math.round(est)} cents`, fn: () => { app.settings.tune = { cents: Math.round(est), at: Date.now(), auto: true }; saveSettings(); renderSettings(); coach(describeTune(Math.round(est)) + ' Play it again and the false wrong notes should be gone.', { quiet: true }); } }] : [])] });
 }
 
@@ -800,8 +818,27 @@ function setStart(bar) {
   if (bar) $('#startLabel').textContent = `Starting at bar ${bar}`;
   setMode(document.body.dataset.mode);
 }
+function drawMarks() {
+  app.layer.parentNode && app.svg.querySelectorAll('.dynmark').forEach((x) => x.remove());
+  const marks = dynamicMarks(app.S, store.get('marks', {}));
+  for (const m of marks) {
+    if (!m.user) continue;
+    const b = app.bars[m.from]; if (!b) continue;
+    const t = svgEl('text', { x: b.x0 - 1.5, y: b.sy1 - 0.6, class: 'dynmark' }, app.svg);
+    t.textContent = m.mark;
+  }
+  renderSettings();
+}
 function offerStart(bar) {
   if (live?.on) return;
+  const sel = $('#markSel'); sel.value = '';
+  sel.onchange = () => {
+    const marks = store.get('marks', {});
+    if (sel.value === '-') delete marks[bar]; else if (sel.value) marks[bar] = sel.value;
+    store.set('marks', marks); drawMarks();
+    coach(sel.value === '-' ? `Removed your marking at bar ${bar}.` : `Bar ${bar} is now marked ${sel.value}. It holds until your next marking or the end of the section.` + (app.settings.vol?.loud != null ? '' : ' Calibrate soft & loud in settings so I can check it.'), { quiet: true });
+    sel.value = '';
+  };
   $('#startChip').hidden = false; $('#startHere').hidden = false;
   $('#startLabel').replaceChildren(document.createTextNode('Bar '), el('b', '', String(bar)));
   $('#startHere').onclick = () => { setStart(bar); if (app.liveOK !== false) startLive(); else coach(`Start your recording at bar ${bar}.`, { quiet: true }); };
@@ -845,6 +882,7 @@ async function boot() {
   $('#ver').textContent = 'v' + VERSION;
   await loadScore();
   renderSettings();
+  drawMarks();
   app.liveOK = !!(navigator.mediaDevices?.getUserMedia) && !(window.self !== window.top && !document.featurePolicy?.allowsFeature?.('microphone'));
   document.body.classList.toggle('nolive', app.liveOK === false);
   setMode('idle');
@@ -862,7 +900,9 @@ async function boot() {
   $('#devToggle').onchange = (e) => { app.dev = e.target.checked; store.set('dev', app.dev); document.body.classList.toggle('dev', app.dev); devTick(); };
   $('#saveTake').onclick = saveTake;
   $('#stopSound').onchange = (e) => { app.settings.stopSound = e.target.checked; saveSettings(); if (e.target.checked) chime(); };
-  $('#openCal').onclick = () => { $('#settings').close(); $('#calDlg').showModal(); };
+  $('#openCal').onclick = () => openCal('tune');
+  $('#openVol').onclick = () => openCal('vol');
+  $('#clearMarks').onclick = () => { store.set('marks', {}); drawMarks(); };
   $('#closeCal').onclick = () => $('#calDlg').close();
   $('#calTune').onclick = calTune;
   $('#calTuneReset').onclick = () => { app.settings.tune = null; saveSettings(); renderSettings(); $('#tuneRes').textContent = describeTune(null); };
@@ -881,7 +921,7 @@ async function boot() {
     if (bar) { showBar(bar, false); offerStart(bar); }
   });
   const hello = app.liveOK
-    ? "Hi! I'm your piano coach for Für Elise. Tap Listen and play from anywhere in the piece, or tap a bar in the score to tell me where you'll start. I'll follow along, stop you if something big goes wrong, and save the small things for the end. If your piano isn't perfectly in tune, run Set up for your piano in settings first."
+    ? "Hi! I'm your piano coach for Für Elise. Tap Listen and play from anywhere in the piece, or tap a bar in the score to tell me where you'll start. I'll follow along, stop you if something big goes wrong, and save the small things for the end. In Settings, run Quick tune if your piano isn't perfectly in tune, and Calibrate soft & loud so I can check your dynamics."
     : "Hi! I'm your piano coach for Für Elise. Record yourself playing (any section, or the whole piece) with your phone's camera or voice recorder, then send it here. I'll follow along in the score, tell you what went wrong and why, and loop the tricky phrases for you. You can also just ask me questions.";
   coach(hello, { quiet: true, actions: app.liveOK ? [] : [{ label: 'Record or upload', primary: true, fn: () => $('#file').click() }] });
   // capabilities (window.claude may arrive a moment after load)
