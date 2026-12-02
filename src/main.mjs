@@ -8,7 +8,7 @@ import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, 
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
 
@@ -71,7 +71,7 @@ function markTake(take, focus) {
   if (!take) return;
   for (const m of take.mistakes) {
     const on = focus && focus.id === m.id;
-    if ((m.conf < 0.6 && !on) || m.type === 'skipped_repeat') continue;
+    if (m.conf < 0.6 && !on) continue;
     const keys = m.keys.length ? m.keys.slice(0, 6) : [];
     let anchor = null;
     for (const k of keys) {
@@ -163,7 +163,7 @@ async function handleFile(file, phrase) {
 }
 
 function analysisOpts() {
-  const o = { vol: app.settings.vol, marks: store.get('marks', {}) };
+  const o = { vol: app.settings.vol, marks: store.get('marks', {}), repeats: app.settings.repeats !== false };
   if (app.startBar) o.startTimes = app.S.groups.filter((g) => g.bar === app.startBar).map((g) => g.t);
   return o;
 }
@@ -232,7 +232,10 @@ function liveCheck(T) {
     if (known.length) { opts.startTimes = [known[known.length - 1].st]; opts.priorCost = 4; }
     else if (live.phrase) opts.startTimes = app.S.groups.filter((g) => g.ubar === live.phrase.startU).map((g) => g.t);
     else if (app.startBar) opts.startTimes = app.S.groups.filter((g) => g.bar === app.startBar).map((g) => g.t);
+    opts.prevSteps = live.steps || [];
+    opts.repeats = app.settings.repeats !== false;
     const r = analyze(app.S, recent, liveHistory(), opts);
+    live.steps = r.steps || live.steps;
     live.lastAnalysis = r; live.analyseMs = performance.now() - ta;
     live.track = r.path.filter((st) => st.type !== 'stay').map((st) => ({ t: r.P[st.pg].t, st: app.S.groups[st.sg].t }));
     follow(r);
@@ -476,7 +479,7 @@ async function reportTake(take, { live }) {
       b.appendChild(item);
     });
   }
-  const others = confident.filter((m) => !pri.some((p) => p.items.includes(m)) && m.type !== 'skipped_repeat' && m.cat !== 'touch');
+  const others = confident.filter((m) => !pri.some((p) => p.items.includes(m)) && m.cat !== 'touch');
   if (others.length) b.appendChild(detailsList(`Also noticed (${others.length})`, others));
   const unsure = stillUnsure(take);
   if (unsure.length) b.appendChild(detailsList(`Not sure, I may have misheard (${unsure.length})`, unsure));
@@ -645,7 +648,7 @@ function writtenSummary(take) {
   const p = take.priorities[0];
   if (!p) return `That was clean as far as I can hear. ${goodNews(take)} Next, try it again a touch faster, or move on to the next section.`;
   const m = p.items[0];
-  const tip = { misread: 'Look at the score for that note, say its name out loud, then play the figure slowly three times correctly before going back to tempo.',
+  const tip = { skipped_repeat: 'At the end of the section, go back to the repeat sign and play it again with the second ending. Mark the repeat in your score so you see it coming.', misread: 'Look at the score for that note, say its name out loud, then play the figure slowly three times correctly before going back to tempo.',
     position_shift: 'Check where your hand lands before the passage. Play just the first note of each group, hands separately, then fill in.',
     lost_place: 'Practice the transition into that spot, starting two bars earlier, until you can play through it without looking away from the score.',
     breakdown: 'Start two bars before the spot, slowly, and stop before you would have stopped. Then add one note at a time.',
@@ -706,6 +709,7 @@ function renderSettings() {
   }
   $('#speak').checked = !!app.settings.speak;
   $('#stopSound').checked = app.settings.stopSound !== false;
+  $('#repeatsOn').checked = app.settings.repeats !== false;
   const t = app.settings.tune?.cents, v = app.settings.vol;
   $('#pianoStatus').textContent = t ? `${Math.abs(t)} cents ${t < 0 ? 'flat' : 'sharp'}, corrected` : 'Standard pitch';
   $('#volStatus').textContent = v?.soft != null && v?.loud != null ? `Calibrated ${when(v.at)} · ${Math.round(v.loud - v.soft)} dB between your pp and ff` : 'Not calibrated: I can\'t tell pp from ff yet';
@@ -902,6 +906,7 @@ async function boot() {
   $('#stopSound').onchange = (e) => { app.settings.stopSound = e.target.checked; saveSettings(); if (e.target.checked) chime(); };
   $('#openCal').onclick = () => openCal('tune');
   $('#openVol').onclick = () => openCal('vol');
+  $('#repeatsOn').onchange = (e) => { app.settings.repeats = e.target.checked; saveSettings(); };
   $('#clearMarks').onclick = () => { store.set('marks', {}); drawMarks(); };
   $('#closeCal').onclick = () => $('#calDlg').close();
   $('#calTune').onclick = calTune;

@@ -16,7 +16,7 @@ for (let T = 0.5; T < end; T += 0.1) {
   if (T - lastOn > 0.25) continue;
   const rec = notes.filter(n => n.on > T - 14);
   const hist = {}; for (const [k, set] of Object.entries(sess)) hist[k] = { n: 0, ubars: [...set] };
-  const r = analyze(S, rec, hist);
+  const r = analyze(S, rec, hist, { prevSteps: state.steps || [] }); state.steps = r.steps || state.steps;
   for (const m of r.mistakes) if (m.ctx) (sess[m.ctx] ||= new Set()).add(m.ubar);
   state.last = r;
   const m = pickLiveStop(r, T, lastOn, settings, state);

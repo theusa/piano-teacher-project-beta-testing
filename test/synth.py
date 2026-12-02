@@ -109,6 +109,14 @@ def scenario(name, seconds_limit=None):
             if n['on'] > t + 0.01: n['on'] += shift
         notes += add
         truth.append(('repeated E-D# extra times', extra, 'after bar 13'))
+    if name == 'skiprepeat':
+        # bars 1-7, second ending (bar 8), straight on to bar 9-12: no repeat
+        ev = [e for e in EV if e[7] <= 7 or 16 <= e[7] <= 20]
+        notes = perform(ev)
+        t7 = max(n['on'] for n, e in zip(notes, ev) if e[7] <= 7); t16 = min(n['on'] for n, e in zip(notes, ev) if e[7] >= 16)
+        for n, e in zip(notes, ev):
+            if e[7] >= 16: n['on'] -= (t16 - t7) - 0.2
+        truth.append(('skipped repeat', 'went to bar 9 after one pass of 1-8'))
     if name == 'clean':
         pass
     elif name == 'mistakes':

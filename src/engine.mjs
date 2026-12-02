@@ -61,7 +61,7 @@ export const TYPES = {
   section_contrast: { sev: .30, cat: 'touch',   label: 'No contrast between sections' },
   uneven_volume:    { sev: .25, cat: 'touch',   label: 'Uneven E–D♯ figure' },
   heavy_ending:     { sev: .25, cat: 'touch',   label: 'Heavy phrase endings' },
-  skipped_repeat:   { sev: .15, cat: 'repeat',  label: 'Skipped the repeat' },
+  skipped_repeat:   { sev: .70, cat: 'repeat',  label: 'Skipped the repeat' },
 };
 
 const NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'B♭', 'B'];
@@ -88,9 +88,21 @@ export function prepScore(score) {
     });
   }
   // accidentals per display bar: pitches with black keys appearing in the bar (A minor has none)
+  // written repeats: where the playthrough jumps back in printed bar numbers
+  const ubars = [...new Set(ev.map((e) => e.ubar))].sort((a, b) => a - b);
+  const dbar = {};
+  for (const u of ubars) { const c = {}; for (const e of ev) if (e.ubar === u) c[e.bar] = (c[e.bar] || 0) + 1; dbar[u] = +Object.entries(c).sort((a, b) => b[1] - a[1])[0][0]; }
+  const repeats = [];
+  for (let i = 1; i < ubars.length; i++) {
+    const r = ubars[i], prev = ubars[i - 1];
+    if (dbar[r] >= dbar[prev]) continue;
+    const after = ubars.find((u) => u > r && dbar[u] > dbar[prev]);
+    let p1 = prev; while (dbar[p1 - 1] != null && dbar[p1 - 1] < dbar[p1] && dbar[p1 - 1] >= dbar[r]) p1--;
+    repeats.push({ p1: [p1, prev], p2: [r, after - 1], after, fromBar: dbar[r], toBar: dbar[prev], afterBar: dbar[after] });
+  }
   const ubarStart = {};
   for (const [b, t] of Object.entries(score.ubarStart)) ubarStart[b] = t;
-  return { score, ev, groups, ubarStart, barLen: score.barLen };
+  return { score, ev, groups, ubarStart, barLen: score.barLen, repeats, dbar };
 }
 
 // ---------- transcription cleanup ----------
@@ -435,8 +447,32 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
         text: back < 3 ? `You went back to bar ${b.bar} and played it again from there.` : `You restarted from bar ${b.bar} after reaching bar ${a.bar}.`, keys: b.ev.map((e) => e.k) }));
     } else {
       const fwdBars = (b.t - a.t) / S.barLen;
-      if (b.bar <= a.bar + 1 && fwdBars > 4) M.push(mk('skipped_repeat', { bar: a.bar, ubar: a.ubar, t: j.t, conf: 0.7, text: `You skipped the written repeat after bar ${a.bar}. Fine if you meant to.` }));
+      if (b.bar <= a.bar + 1 && fwdBars > 4) { /* a skipped repeat: reported by the repeat check below */ }
       else if (fwdBars > 1.5) M.push(mk('lost_place', { bar: b.bar, ubar: b.ubar, t: j.t, text: `You jumped from bar ${a.bar} to bar ${b.bar}, skipping ${Math.round(fwdBars)} bars.`, keys: b.ev.map((e) => e.k) }));
+    }
+  }
+
+  // --- written repeats: went on without playing the section a second time
+  if (opts.repeats !== false) {
+    // live analysis sees only the last few seconds: include what was played earlier in the take
+    const steps = [...(opts.prevSteps || []).filter((x) => x.t < (P[0]?.t ?? 0)),
+      ...path.filter((st) => st.type !== 'stay').map((st) => ({ u: G[st.sg].ubar, bar: G[st.sg].bar, t: P[st.pg].t }))];
+    out.steps = steps;
+    for (const R of S.repeats) {
+      const firstAfter = steps.find((x) => x.u >= R.after);
+      if (!firstAfter) continue;
+      const before = steps.filter((x) => x.t < firstAfter.t && x.u < R.after);
+      if (!before.length) continue; // started after the repeat
+      // count a pass only from notes of its own bars (an upbeat printed in another bar doesn't count)
+      const own = (x) => x.bar === S.dbar[x.u];
+      const inP1 = before.filter((x) => own(x) && x.u >= R.p1[0] && x.u <= R.p1[1] && !(x.u >= R.p2[0] && x.u <= R.p2[1])).length >= 3;
+      const inP2 = before.filter((x) => own(x) && x.u >= R.p2[0] && x.u <= R.p2[1]).length >= 3;
+      if (inP1 && inP2) continue; // played it twice
+      const startBar = before[0].bar;
+      if (startBar > R.toBar) continue;
+      M.push(mk('skipped_repeat', { bar: R.afterBar, ubar: firstAfter.u, t: firstAfter.t, conf: 0.8,
+        keys: G.filter((g) => g.ubar === R.p2[1]).flatMap((g) => g.ev.map((e) => e.k)),
+        text: `You went on to bar ${R.afterBar} without taking the repeat. The score repeats bars ${R.fromBar}–${R.toBar}: at the repeat sign, go back to bar ${R.fromBar}, play the section again with the second ending, then go on.` }));
     }
   }
 
@@ -808,7 +844,7 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
 
 // group mistakes into the few things worth practicing
 export function priorities(M) {
-  const reportable = M.filter((m) => m.conf >= 0.6 && m.type !== 'self_corrected' && m.type !== 'skipped_repeat');
+  const reportable = M.filter((m) => m.conf >= 0.6 && m.type !== 'self_corrected');
   const clusters = {};
   for (const m of reportable) {
     const key = ['rushed', 'dragged', 'voicing'].includes(m.type) ? m.type : m.type + ':' + (m.type === 'misread' ? m.ctx : Math.floor((m.bar - 1) / 4));
@@ -823,7 +859,7 @@ export const LEVELS = { strict: 0.4, balanced: 0.65, flow: 0.88 };
 export function shouldStop(m, settings) {
   const ov = settings.overrides?.[m.cat] || 'auto';
   if (ov === 'never') return false;
-  if (m.type === 'self_corrected' || m.type === 'skipped_repeat') return false;
+  if (m.type === 'self_corrected') return false;
   if (m.conf < 0.65) return false;
   if (ov === 'always') return m.sev >= 0.3;
   return m.sev >= (LEVELS[settings.level] ?? 0.65);
