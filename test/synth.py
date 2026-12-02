@@ -117,6 +117,18 @@ def scenario(name, seconds_limit=None):
         for n, e in zip(notes, ev):
             if e[7] >= 16: n['on'] -= (t16 - t7) - 0.2
         truth.append(('skipped repeat', 'went to bar 9 after one pass of 1-8'))
+    if name == 'stopgo':
+        # a student who doesn't know the notes yet: little pauses every bar or two, slow hard bars
+        ev = [e for e in EV if e[7] <= 16]
+        notes = perform(ev)
+        import random; random.seed(3)
+        shift = 0.0; pausebars = {3, 4, 6, 7, 10, 12, 13}
+        last = None
+        for n, e in zip(notes, ev):
+            if e[7] != last and e[7] in pausebars: shift += random.uniform(0.45, 0.9)
+            last = e[7]
+            n['on'] += shift
+        truth.append(('stop and go', sorted(pausebars)))
     if name == 'clean':
         pass
     elif name == 'mistakes':

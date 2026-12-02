@@ -8,7 +8,7 @@ import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, 
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.6.2';
+const VERSION = '0.7.0';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
 
@@ -340,7 +340,12 @@ function stopPlayback() { if (playing) { playing.cancel = true; playing.timers.f
 
 async function playPhrase(ubar, mode = 'slow', opts = {}) {
   stopPlayback();
-  const W = loopWindow(app.S, ubar);
+  let W = loopWindow(app.S, ubar);
+  if (opts.startU) { // an exact span of the playthrough (practice chunks)
+    const ts = app.S.ubarStart[opts.startU] ?? 0, te = app.S.ubarStart[opts.endU + 1] ?? (app.S.ev[app.S.ev.length - 1].t + 0.2);
+    const ev = app.S.ev.filter((e) => e.t >= ts - 1e-6 && e.t < te - 1e-6);
+    W = { startU: opts.startU, endU: opts.endU, ts, te, ev, fromBar: ev[0]?.bar, toBar: ev[ev.length - 1]?.bar };
+  }
   const ctx = outCtx();
   const gain = ctx.createGain(); gain.gain.value = 1; gain.connect(ctx.destination);
   const spw = app.take?.spw || app.S.score.nominalWholeSec;
@@ -389,6 +394,7 @@ async function playPhrase(ubar, mode = 'slow', opts = {}) {
     t += len + 0.6;
   }
   P.timers.push(setTimeout(() => { if (!P.cancel) { setPlayUI(null); app.under.querySelectorAll('.barplay').forEach((x) => x.remove()); } }, (t - ctx.currentTime) * 1000));
+  W.durationSec = t - ctx.currentTime;
   return W;
 }
 
@@ -420,7 +426,7 @@ function phraseActions(m) {
     { label: 'Hear it slower', fn: () => playPhrase(m.ubar, 'slow') },
     { label: 'Hear it right', fn: () => playPhrase(m.ubar, 'correct') },
     ...(app.take?.path ? [{ label: 'You vs. score', fn: () => playPhrase(m.ubar, 'compare') }] : []),
-    { label: 'Try this phrase', primary: true, fn: () => tryPhrase(m.ubar) },
+    { label: 'Practice with me', primary: true, fn: () => practice(m) },
   ];
 }
 function tryPhrase(ubar) {
@@ -430,6 +436,192 @@ function tryPhrase(ubar) {
     coach(`Record just bars ${W.fromBar}–${W.toBar} and send it. I'll check only that phrase.`, { actions: [{ label: 'Record or upload', primary: true, fn: () => { app.pendingPhrase = W; $('#file').click(); } }], quiet: true });
   } else startLive(W);
 }
+
+// ---------- guided practice: a teacher's loop on one trouble spot ----------
+// Hear it slowly; play it with the click; three clean in a row earns a faster tempo; at full tempo,
+// put it back in context. Misses make it slower, then shorter, then one hand at a time.
+let prac = null;
+const handScores = {};
+function scoreFor(hands) {
+  if (hands === 'both') return app.S;
+  return (handScores[hands] ||= prepScore({ ...app.S.score, events: app.S.score.events.filter((e) => e[3] === (hands === 'R' ? 0 : 1)) }));
+}
+function eighthBpm(spw) { return Math.round(60 / (spw / 8)); }
+function chunkFor(m) {
+  const maxU = app.S.groups[app.S.groups.length - 1].ubar;
+  let a, b;
+  if (m.span) { a = m.span[0]; b = Math.min(m.span[1], m.span[0] + 3); }
+  else { a = Math.max(1, m.ubar - 1); b = Math.min(maxU, m.ubar + 1); }
+  return { startU: a, endU: b };
+}
+function chunkBars(c) {
+  const bars = app.S.groups.filter((g) => g.ubar >= c.startU && g.ubar <= c.endU && !g.ev.every((e) => e.grace)).map((g) => g.bar);
+  return { fromBar: bars[0], toBar: bars[bars.length - 1] };
+}
+async function practice(m) {
+  if (app.liveOK === false) { tryPhrase(m.ubar); return; }
+  if (live?.on) await stopLive('user');
+  await stopPractice(true);
+  stopPlayback();
+  const goal = app.take?.spw || app.S.score.nominalWholeSec;
+  prac = { ...chunkFor(m), focus: m, goalSpw: goal, pct: 0.7, streak: 0, need: 3, fails: 0, hands: 'both', phase: 'chunk', metro: app.settings.metro !== false, notes: [], att: null, clicks: [], results: [] };
+  Object.assign(prac, chunkBars(prac));
+  renderPractice();
+  coach(`Let's fix bars ${prac.fromBar}–${prac.toBar}. Here's how: listen to it once slowly, then play it with the click at ♪ = ${eighthBpm(goal / prac.pct)}. Pause for a second or two between tries and I'll check each one. Three clean in a row and we speed up.`, { quiet: false });
+  markTake(app.take, m);
+  await playChunk(true);
+  await startPracListening();
+}
+async function playChunk(wait) {
+  const W = await playPhrase(prac.startU, 'slow', { pct: prac.pct, repeats: 1, startU: prac.startU, endU: prac.endU });
+  if (wait) await new Promise((r) => setTimeout(r, (W.durationSec || 4) * 1000 + 400));
+}
+async function startPracListening() {
+  const bp = await getBP();
+  const L = new LiveListener(await bp.model, { cents: cents() });
+  prac.L = L;
+  L.onNotes = (fresh) => {
+    for (const n of fresh) {
+      // the click is not a note
+      if (n.p >= 96 && prac.clicks.some((c) => Math.abs(c - n.on) < 0.05)) continue;
+      // a clear gap before this note: the previous try is over (judge it on its own notes)
+      if (prac.att?.last != null && n.on - prac.att.last > tryGap()) endTry();
+      prac.notes.push(n);
+      if (!prac.att) prac.att = { t0: n.on, ons: [] };
+      prac.att.ons.push(n.on);
+      prac.att.last = Math.max(prac.att.last ?? 0, n.on);
+    }
+    pracCheck(L.time);
+  };
+  L.onTick = (T) => { pracSilence(T); };
+  try { await L.start(); } catch (e) { coach("I couldn't start the microphone. Allow microphone access and try again."); prac = null; renderPractice(); return; }
+  prac.t0Audio = performance.now() / 1000 - L.time;
+  setMode('live'); $('#listen').textContent = 'Stop practicing';
+  startMetronome();
+}
+function pracAnalyze(att = prac.att) {
+  const S = scoreFor(prac.hands);
+  const ns = prac.notes.filter((n) => n.on >= att.t0 - 0.05 && n.on <= (att.last ?? 1e9) + 0.01);
+  if (ns.length < 3) return null;
+  const startTimes = S.groups.filter((g) => g.ubar === prac.startU).map((g) => g.t);
+  return analyze(S, ns, liveHistory(), { startTimes, priorCost: 5, repeats: false, vol: app.settings.vol, marks: store.get('marks', {}) });
+}
+function pracCheck(T) {
+  if (!prac?.att || prac.att.ons.length % 3) return; // follow along every few notes
+  const r = pracAnalyze(); if (!r) return;
+  prac.att.r = r;
+  const st = [...r.path].reverse().find((x) => x.type !== 'stay');
+  if (st) { const g = scoreFor(prac.hands).groups[st.sg]; if (g.bar !== app.followBar) { app.followBar = g.bar; showBar(g.bar, false, 'barlive'); } }
+}
+// a try ends at a pause clearly longer than any rest in the music: 4.5 of the player's
+// typical note gaps (rests in these bars are at most three sixteenths), and at least a second
+function tryGap() {
+  const o = [...(prac.att?.ons || [])].sort((a, b) => a - b), d = [];
+  for (let i = 1; i < o.length; i++) if (o[i] - o[i - 1] > 0.06) d.push(o[i] - o[i - 1]);
+  d.sort((a, b) => a - b);
+  const med = d.length >= 3 ? d[d.length >> 1] : (prac.goalSpw / prac.pct) / 16;
+  return Math.max(1.0, med * 4.5);
+}
+function endTry() {
+  const att = prac.att; prac.att = null;
+  att.r = pracAnalyze(att);
+  evaluateAttempt(att, !!(att.r?.coverage && att.r.coverage.toU >= prac.endU));
+}
+function pracSilence(T) {
+  if (!prac?.att?.last) return;
+  if (T - prac.att.last > tryGap()) endTry();
+}
+function evaluateAttempt(att, reached) {
+  const r = att.r;
+  if (!r || !r.coverage) return;
+  const inChunk = (m) => m.ubar >= prac.startU && m.ubar <= prac.endU;
+  const skip = new Set(['flat_dynamics', 'unsteady_tempo', 'skipped_repeat', 'self_corrected', 'voicing', 'section_contrast']);
+  const problems = r.mistakes.filter((m) => inChunk(m) && m.conf >= 0.6 && (m.sev >= 0.3 || m.type === 'hesitation') && !skip.has(m.type));
+  const startedLate = r.coverage.fromU > prac.startU;
+  const target = prac.goalSpw / prac.pct;
+  const tooFast = r.spw && target / r.spw > 1.15;
+  let msg, ok = false;
+  if (!reached) msg = `You stopped at bar ${r.coverage.toBar}. Go from bar ${prac.fromBar} again, slower if you need to, and keep going through it.`;
+  else if (problems.length) msg = problems[0].text.replace(/^Bar \d+(, (right|left) hand)?: /, (x) => x) + (problems.length > 1 ? ` (and ${problems.length - 1} more)` : '');
+  else if (tooFast) msg = `Right notes, but faster than the click (about ♪ = ${eighthBpm(r.spw)} instead of ${eighthBpm(target)}). Stay with the click; speed comes from the clean repetitions.`;
+  else { ok = true; }
+  prac.results.push(ok);
+  if (startedLate && ok) msg = null;
+  if (ok) {
+    prac.streak++; prac.fails = 0;
+    if (prac.streak < prac.need) { pracSay(`Clean. ${prac.streak} of ${prac.need}.`); }
+    else levelUp();
+  } else {
+    prac.streak = 0; prac.fails++;
+    markTake({ mistakes: problems }, problems[0]);
+    if (prac.fails === 2 && prac.pct > 0.5) { prac.pct = Math.max(0.5, prac.pct - 0.1); restartMetronome(); msg += ` Let's slow down to ♪ = ${eighthBpm(prac.goalSpw / prac.pct)}.`; }
+    else if (prac.fails === 4 && prac.endU > prac.startU && problems[0]) { prac.startU = Math.max(prac.startU, problems[0].ubar - 1); prac.endU = Math.min(prac.endU, problems[0].ubar + 1); if (prac.endU - prac.startU > 1) prac.startU = problems[0].ubar; Object.assign(prac, chunkBars(prac)); msg += ` Let's make it smaller: just bars ${prac.fromBar}–${prac.toBar}.`; }
+    else if (prac.fails === 6 && prac.hands === 'both') {
+      const h = problems[0]?.hand ?? 0; prac.hands = h === 1 ? 'L' : 'R'; prac.fails = 0;
+      msg += ` Let's take the ${h === 1 ? 'left' : 'right'} hand alone until it's automatic.`;
+    }
+    pracSay(msg);
+  }
+  renderPractice();
+}
+function levelUp() {
+  prac.streak = 0;
+  if (prac.hands !== 'both') { prac.hands = 'both'; pracSay(`Three clean with one hand. Now hands together, same tempo.`); return; }
+  if (prac.phase === 'chunk' && prac.pct < 0.999) {
+    prac.pct = Math.min(1, prac.pct + 0.1); restartMetronome();
+    pracSay(`Three clean in a row. Speeding up to ♪ = ${eighthBpm(prac.goalSpw / prac.pct)}.`); return;
+  }
+  if (prac.phase === 'chunk') {
+    const maxU = app.S.groups[app.S.groups.length - 1].ubar;
+    prac.phase = 'connect'; prac.startU = Math.max(1, prac.startU - 2); prac.endU = Math.min(maxU, prac.endU + 1); Object.assign(prac, chunkBars(prac));
+    pracSay(`Three clean at your tempo. Now put it back in context: from bar ${prac.fromBar} to bar ${prac.toBar}.`); return;
+  }
+  pracSay(`Bars ${prac.fromBar}–${prac.toBar} are solid: three clean in a row at your tempo, in context. Play the whole piece again and see if it holds.`);
+  coach('', { actions: [{ label: 'Play the whole piece', primary: true, fn: async () => { await stopPractice(); startLive(); } }, { label: 'Keep practicing this', fn: () => { prac && (prac.need = 3); } }] });
+  stopPractice();
+}
+function pracSay(text) { if (!text) return; coach(text, { quiet: true }); if (app.settings.speak) say(text); }
+async function stopPractice(silent) {
+  if (!prac) return;
+  stopMetronome();
+  const p = prac; prac = null;
+  if (p.L?.on) await p.L.stop();
+  app.under?.querySelectorAll('.barlive').forEach((x) => x.remove());
+  setMode('idle'); renderPractice();
+  if (!silent && p.results.length) coach(`Practice summary: ${p.results.filter(Boolean).length} clean out of ${p.results.length} tries on bars ${p.fromBar}–${p.toBar}.`, { quiet: true });
+}
+function renderPractice() {
+  const box = $('#practice');
+  if (!prac) { box.hidden = true; return; }
+  box.hidden = false;
+  $('#pracBars').textContent = `Bars ${prac.fromBar}–${prac.toBar}` + (prac.hands !== 'both' ? (prac.hands === 'R' ? ' · right hand' : ' · left hand') : '') + (prac.phase === 'connect' ? ' · in context' : '');
+  $('#pracTempo').textContent = `♪ = ${eighthBpm(prac.goalSpw / prac.pct)}` + (prac.pct < 0.999 ? ` → ${eighthBpm(prac.goalSpw)}` : '');
+  $('#pracDots').textContent = '●'.repeat(prac.streak) + '○'.repeat(Math.max(0, prac.need - prac.streak));
+  $('#pracClick').setAttribute('aria-pressed', String(prac.metro));
+  $('#pracHands').value = prac.hands;
+}
+// metronome: eighth-note clicks, accented on each bar; a high, short tick the transcriber ignores
+let metro = null;
+function startMetronome() {
+  stopMetronome();
+  if (!prac?.metro) return;
+  const ctx = outCtx(), interval = prac.goalSpw / prac.pct / 8;
+  let next = ctx.currentTime + 0.1, n = 0;
+  metro = setInterval(() => {
+    while (next < ctx.currentTime + 0.15) {
+      const len = 0.012, buf = ctx.createBuffer(1, Math.ceil(ctx.sampleRate * len), ctx.sampleRate), d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / d.length);
+      const src = ctx.createBufferSource(); src.buffer = buf;
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 6000;
+      const g = ctx.createGain(); g.gain.value = n % 3 === 0 ? 0.5 : 0.22;
+      src.connect(hp); hp.connect(g); g.connect(ctx.destination); src.start(next);
+      if (prac?.L) prac.clicks.push(prac.L.time + (next - ctx.currentTime)); if (prac && prac.clicks.length > 200) prac.clicks.shift();
+      next += interval; n++;
+    }
+  }, 25);
+}
+function stopMetronome() { if (metro) clearInterval(metro); metro = null; }
+function restartMetronome() { if (prac?.metro) startMetronome(); }
 
 function interruptCard(m, take, info) {
   const box = addMsg('coach stop', '');
@@ -596,6 +788,7 @@ How to coach:
 - Only state mistakes listed in the findings. Never invent mistakes or claim to hear things not in the data. Findings marked unsure may be the app mishearing; say so if you mention them.
 - The app cannot hear pedaling, fingering, posture, or hand tension. If asked, say so and suggest what to check themselves.
 - Bar numbers follow the printed score (first full bar = bar 1). "Playthrough bar" counts bars including repeats; use it only for tools.
+- The app has a guided practice loop (start_practice): slow tempo with a metronome, three clean in a row to speed up, then back in context. Offer it for spots that keep going wrong, and for stop-and-go playing.
 - You can use the tools to play a phrase slowly, play it the right way, compare their playing to the score, highlight a bar, or change when the app interrupts them. Use a tool when the student asks for one of these or when it clearly helps.
 
 Student settings: interrupt level "${app.settings.level}" (strict stops for most mistakes, balanced for serious ones, flow only for breakdowns or getting lost); per-category overrides: ${JSON.stringify(app.settings.overrides)}.
@@ -608,6 +801,9 @@ const tools = [
   { name: 'play_phrase', description: 'Play a 4-bar phrase around a bar through the speaker, highlighting notes in the score. mode: slow (loops 3 times at reduced speed), correct (once at the student\'s tempo, as written), compare (the student\'s own playing of that phrase, then the score).',
     inputSchema: { type: 'object', properties: { playthrough_bar: { type: 'integer', description: 'playthrough bar (counting repeats) from the findings, or a printed bar number if no take' }, mode: { type: 'string', enum: ['slow', 'correct', 'compare'] }, speed_percent: { type: 'integer', minimum: 30, maximum: 120 } }, required: ['playthrough_bar', 'mode'] },
     execute: async ({ playthrough_bar, mode, speed_percent }) => { const W = await playPhrase(playthrough_bar, mode, speed_percent ? { pct: speed_percent / 100 } : {}); return `Playing bars ${W.fromBar}-${W.toBar} (${mode}).`; } },
+  { name: 'start_practice', description: 'Start a guided practice loop on a few bars: the app plays them slowly, runs a metronome, listens to each try, counts clean repetitions and raises the tempo after three clean in a row. Use when the student wants to work on a spot.',
+    inputSchema: { type: 'object', properties: { bar: { type: 'integer', description: 'printed bar number to centre the practice on' } }, required: ['bar'] },
+    execute: async ({ bar }) => { const g = (app.take?.path ? app.S.groups.find((x) => x.bar === bar && app.take.path.some((st) => app.S.groups[st.sg].ubar === x.ubar)) : null) || app.S.groups.find((x) => x.bar === bar); if (!g) return 'No such bar.'; practice({ ubar: g.ubar, bar }); return `Practice started on the bars around ${bar}.`; } },
   { name: 'show_bar', description: 'Scroll the score to a printed bar number and highlight it.', inputSchema: { type: 'object', properties: { bar: { type: 'integer' } }, required: ['bar'] },
     execute: async ({ bar }) => { showBar(bar); return `Showing bar ${bar}.`; } },
   { name: 'set_interrupts', description: 'Change when the app stops the student mid-piece. level: strict | balanced | flow. overrides: per category (pitch, missing, repeat, flow, rhythm, touch) one of always | never | auto.',
@@ -671,7 +867,10 @@ function writtenSummary(take) {
   const p = take.priorities[0];
   if (!p) return `That was clean as far as I can hear. ${goodNews(take)} Next, try it again a touch faster, or move on to the next section.`;
   const m = p.items[0];
-  const tip = { skipped_repeat: 'At the end of the section, go back to the repeat sign and play it again with the second ending. Mark the repeat in your score so you see it coming.', misread: 'Look at the score for that note, say its name out loud, then play the figure slowly three times correctly before going back to tempo.',
+  const tip = { stop_and_go: 'Practice those bars with me at a slower tempo, with the click, until you can play them three times in a row without stopping. Then speed up a notch.',
+    going_back: 'Next time, keep playing through mistakes. Afterwards, practice just the spots where you went back.',
+    unsteady_tempo: 'Set a metronome to the speed of your hardest bar and play the whole section at that speed.',
+    skipped_repeat: 'At the end of the section, go back to the repeat sign and play it again with the second ending. Mark the repeat in your score so you see it coming.', misread: 'Look at the score for that note, say its name out loud, then play the figure slowly three times correctly before going back to tempo.',
     position_shift: 'Check where your hand lands before the passage. Play just the first note of each group, hands separately, then fill in.',
     lost_place: 'Practice the transition into that spot, starting two bars earlier, until you can play through it without looking away from the score.',
     breakdown: 'Start two bars before the spot, slowly, and stop before you would have stopped. Then add one note at a time.',
@@ -756,6 +955,7 @@ function setMode(m) {
 function setPlayUI(label) { const p = $('#playing'); if (label) { p.hidden = false; $('#playingLabel').textContent = label; } else p.hidden = true; }
 function listen() {
   outCtx(); // unlock sound now (a tap), so the stop chime can play later
+  if (prac) { stopPractice(); return; }
   if (live?.on) { stopLive('user'); return; }
   if (app.liveOK === false) { $('#file').click(); return; }
   startLive();
@@ -929,6 +1129,12 @@ async function boot() {
   $('#stopSound').onchange = (e) => { app.settings.stopSound = e.target.checked; saveSettings(); if (e.target.checked) chime(); };
   $('#openCal').onclick = () => openCal('tune');
   $('#openVol').onclick = () => openCal('vol');
+  $('#pracSlower').onclick = () => { if (!prac) return; prac.pct = Math.max(0.4, prac.pct - 0.1); prac.streak = 0; restartMetronome(); renderPractice(); };
+  $('#pracFaster').onclick = () => { if (!prac) return; prac.pct = Math.min(1.1, prac.pct + 0.1); prac.streak = 0; restartMetronome(); renderPractice(); };
+  $('#pracHear').onclick = () => { if (prac) playChunk(false); };
+  $('#pracHands').onchange = (e) => { if (!prac) return; prac.hands = e.target.value; prac.streak = 0; renderPractice(); };
+  $('#pracClick').onclick = () => { if (!prac) return; prac.metro = !prac.metro; app.settings.metro = prac.metro; saveSettings(); prac.metro ? startMetronome() : stopMetronome(); renderPractice(); };
+  $('#pracDone').onclick = () => stopPractice();
   $('#repeatsOn').onchange = (e) => { app.settings.repeats = e.target.checked; saveSettings(); };
   $('#clearMarks').onclick = () => { store.set('marks', {}); drawMarks(); };
   $('#closeCal').onclick = () => $('#calDlg').close();

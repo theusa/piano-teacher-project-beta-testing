@@ -94,7 +94,7 @@ export class LiveListener {
     }
     // keep offsets growing for notes still sounding
     for (const n of raw) { const onT = n.startTimeSeconds * k + w0; const m = this.notes.find((m) => m.p === n.pitchMidi && Math.abs(m.on - onT) < 0.08); if (m) m.off = Math.max(m.off, onT + n.durationSeconds * k); }
-    if (fresh.length) { this.notes.sort((a, b) => a.on - b.on); this.onNotes?.(fresh, T); }
+    if (fresh.length) { this.notes.sort((a, b) => a.on - b.on); fresh.sort((a, b) => a.on - b.on); this.onNotes?.(fresh, T); }
     this.onTick?.(T);
   }
   async stop() {

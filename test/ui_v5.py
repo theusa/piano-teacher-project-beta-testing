@@ -7,7 +7,7 @@ async def main():
         pg.on('pageerror', lambda e: logs.append('PAGEERROR '+str(e)))
         await pg.goto('http://localhost:8765/index.html'); await pg.evaluate("localStorage.setItem('fe.ctx', JSON.stringify({'x':3})); localStorage.setItem('fe.ver', JSON.stringify('0.4.0'))"); await pg.reload(); await pg.wait_for_timeout(4000)
         print('ctx after upgrade:', await pg.evaluate("localStorage.getItem('fe.ctx')"))
-        await pg.set_input_files('#file', 'test/m2.wav')
+        await pg.set_input_files('#file', 'test/skip.wav')
         for i in range(150):
             await pg.wait_for_timeout(2000)
             if await pg.query_selector('.report'): break

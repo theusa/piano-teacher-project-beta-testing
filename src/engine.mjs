@@ -32,6 +32,9 @@ export const CATS = {
 // base severity (0-1), category, whether it can trigger a stop at all
 export const TYPES = {
   breakdown:        { sev: .95, cat: 'flow',    label: 'Stopped' },
+  stop_and_go:      { sev: .75, cat: 'flow',    label: 'Stopping and starting' },
+  going_back:       { sev: .70, cat: 'repeat',  label: 'Going back to fix mistakes' },
+  unsteady_tempo:   { sev: .45, cat: 'rhythm',  label: 'Unsteady tempo' },
   lost_place:       { sev: .90, cat: 'flow',    label: 'Lost your place' },
   misread:          { sev: .85, cat: 'pitch',   label: 'Learned a wrong note' },
   position_shift:   { sev: .80, cat: 'pitch',   label: 'Hand shifted out of position' },
@@ -386,7 +389,7 @@ function tempoModel(S, matched, path, P) {
 let MID = 0;
 function mk(type, o) {
   const T = TYPES[type];
-  return { id: ++MID, type, cat: T.cat, label: T.label, sev: Math.min(1, o.sev ?? T.sev), conf: o.conf ?? 0.8, bar: o.bar, ubar: o.ubar, t: o.t, keys: o.keys || [], played: o.played || [], text: o.text, hand: o.hand, recurring: o.recurring || 0, ctx: o.ctx };
+  return { id: ++MID, type, cat: T.cat, label: T.label, sev: Math.min(1, o.sev ?? T.sev), conf: o.conf ?? 0.8, bar: o.bar, ubar: o.ubar, t: o.t, keys: o.keys || [], played: o.played || [], text: o.text, hand: o.hand, recurring: o.recurring || 0, ctx: o.ctx, span: o.span };
 }
 
 export function analyze(S, rawNotes, history = {}, opts = {}) {
@@ -642,12 +645,14 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
   }
 
   // --- timing: hesitations, breakdowns, rushing/dragging, uneven runs, rhythm figures, hands together
-  const allPts = [];
+  const allPts = [], pauses = [];
   for (const r of tm.runs) {
     for (let i = 2; i < r.length; i++) {
       const a = r[i - 1], b = r[i];
-      const exp = (b.ts - a.ts) * (a.spw || tm.spw);
+      // expected gap at the player's typical tempo (a local estimate would absorb the pause itself)
+      const exp = (b.ts - a.ts) * Math.min(a.spw || tm.spw, tm.spw * 1.15);
       const act = b.tp - a.tp;
+      if (act > exp * 1.7 && act - exp > 0.2 && act - exp <= 2.5) pauses.push({ bar: b.g.bar, ubar: b.g.ubar, t: a.tp + exp, gap: act - exp, keys: b.g.ev.map((e) => e.k) });
       if (act - exp > 2.5 && b.g.bar < S.groups[S.groups.length - 1].bar) {
         M.push(mk('breakdown', { bar: b.g.bar, ubar: b.g.ubar, t: a.tp + 0.3, keys: b.g.ev.map((e) => e.k), conf: 0.85, text: `You stopped for ${act.toFixed(1)} seconds before bar ${b.g.bar}.` }));
       } else if (act - exp > Math.max(0.35, exp * 1.0)) {
@@ -656,6 +661,23 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
       }
     }
     allPts.push(...r);
+  }
+  // stop-and-go: several pauses close together is a habit, not one hard spot
+  {
+    pauses.sort((a, b) => a.t - b.t);
+    let i = 0;
+    while (i < pauses.length) {
+      let j = i; while (j + 1 < pauses.length && pauses[j + 1].ubar - pauses[i].ubar <= 6) j++;
+      if (j - i + 1 >= 3) {
+        const c = pauses.slice(i, j + 1);
+        const bars = [...new Set(c.map((x) => x.bar))];
+        M.push(mk('stop_and_go', { bar: c[0].bar, ubar: c[0].ubar, t: c[2].t, conf: 0.75, span: [c[0].ubar, c[c.length - 1].ubar], keys: c.flatMap((x) => x.keys), sev: TYPES.stop_and_go.sev + (c.length >= 5 ? 0.1 : 0),
+          text: `You're stopping and starting: ${c.length} pauses between bar ${c[0].bar} and bar ${c[c.length - 1].bar} (at bar${bars.length > 1 ? 's' : ''} ${bars.slice(0, 6).join(', ')}). The tempo is faster than your hands know the notes yet. Slow down until you can keep a steady beat through these bars, even if a note goes wrong.` }));
+        // the individual hesitations are now part of this
+        for (let k = M.length - 2; k >= 0; k--) if (M[k].type === 'hesitation' && M[k].ubar >= c[0].ubar && M[k].ubar <= c[c.length - 1].ubar) M.splice(k, 1);
+        i = j + 1;
+      } else i++;
+    }
   }
   // rushing / dragging per display bar (within runs)
   const barRate = {};
@@ -681,6 +703,20 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
     else { flushStretch(); if (Math.abs(Math.log(r)) > Math.log(1.2)) stretch.push({ u, r }); }
   }
   flushStretch();
+  // unsteady tempo overall: easy bars fast, hard bars slow
+  {
+    const pauseU = new Set(pauses.map((x) => x.ubar));
+    const rates = ub.filter((u) => !pauseU.has(u) && u < lastU - 1).map((u) => { const v = [...barRate[u].v].sort((a, b) => a - b); return { u, bar: barRate[u].bar, spw: v[v.length >> 1] }; });
+    if (rates.length >= 6) {
+      const sorted = [...rates].sort((a, b) => a.spw - b.spw);
+      const fast = sorted[Math.floor(sorted.length * 0.1)], slow = sorted[Math.floor(sorted.length * 0.9)];
+      if (slow.spw / fast.spw > 1.45) {
+        const bpm = (spw) => Math.round(60 / (spw / 8)); // eighth notes per minute (3/8 time)
+        M.push(mk('unsteady_tempo', { bar: slow.bar, ubar: slow.u, t: barRate[slow.u].t, conf: 0.65,
+          text: `Your tempo swung from about ♪ = ${bpm(slow.spw)} (bar ${slow.bar}) to ♪ = ${bpm(fast.spw)} (bar ${fast.bar}): fast where it's easy, slow where it's hard. Pick the tempo of your hardest bar and play everything at that speed, with a metronome.` }));
+      }
+    }
+  }
   // uneven sixteenths & rhythm figures (single-hand consecutive matched notes)
   for (const h of [0, 1]) {
     const seq = S.ev.filter((e) => e.h === h && !e.grace && pr.matched.has(e.i) && pr.matched.get(e.i).p === e.p);
@@ -782,6 +818,13 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
         text: `Bar${b0 === b1 ? '' : 's'} ${b0}${b0 === b1 ? '' : '–' + b1} ${b0 === b1 ? 'is' : 'are'} marked ${r.m.mark}${r.m.user ? ' (your marking)' : ''}; you played ${loud ? 'too loud, about' : 'too soft, about'} ${name(L)} on this piano. ` +
           (loud ? 'Play closer to the keys with less arm weight.' : 'Use more arm weight and let the sound carry.') }));
     }
+  }
+
+  // going back to fix things, again and again: a practice habit worth breaking
+  {
+    const backs = M.filter((m) => m.type === 'restart' || m.type === 'self_corrected').sort((a, b) => a.t - b.t);
+    if (backs.length >= 3) M.push(mk('going_back', { bar: backs[2].bar, ubar: backs[2].ubar, t: backs[2].t, conf: 0.75, sev: TYPES.going_back.sev,
+      text: `You went back to fix a mistake ${backs.length} times (bars ${[...new Set(backs.map((m) => m.bar))].slice(0, 6).join(', ')}). Each time you go back you practice stopping. Keep the beat going through a wrong note, then fix that spot separately afterwards.` }));
   }
 
   // --- dynamic control (relative to the player's own range; no calibration needed)

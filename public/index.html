@@ -102,6 +102,13 @@ details.more summary{cursor:pointer;color:var(--mute);padding:4px 0}
 .before.major .mb{color:var(--red);font-weight:600}
 .stop .muted{color:var(--mute);font-size:14px;margin:8px 0 0}
 .good{margin-top:12px;color:var(--blue);font-family:Caveat,cursive;font-size:21px;line-height:1.15}
+ #practice{margin:0 14px 8px;border:2px solid #1f9d55;border-radius:12px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;background:var(--panel)}
+#practice[hidden]{display:none}
+#practice .prow{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}
+#practice b{font-weight:600}
+#pracTempo{color:var(--mute);font-size:14px}
+#pracDots{margin-left:auto;color:#1f9d55;letter-spacing:3px;font-size:18px}
+#pracClick[aria-pressed=false]{opacity:.5;text-decoration:line-through}
 #playing{margin:0 14px 8px;display:flex;align-items:center;gap:10px;background:#1f56c4;color:#fff;border-radius:12px;padding:8px 8px 8px 14px;font-size:14px}
 #playing[hidden]{display:none}
 #playing .sp{flex:1}
@@ -172,6 +179,17 @@ body.dev #dev{display:flex}
   </section>
   <aside aria-label="Coach">
     <div id="log" aria-live="polite"></div>
+    <div id="practice" hidden>
+      <div class="prow"><b id="pracBars"></b><span id="pracTempo"></span><span id="pracDots" aria-label="clean in a row"></span></div>
+      <div class="prow">
+        <button class="btn" id="pracHear" type="button">Hear it</button>
+        <button class="btn" id="pracSlower" type="button">Slower</button>
+        <button class="btn" id="pracFaster" type="button">Faster</button>
+        <select class="btn" id="pracHands" aria-label="Hands"><option value="both">Both hands</option><option value="R">Right hand</option><option value="L">Left hand</option></select>
+        <button class="btn" id="pracClick" type="button" aria-pressed="true">Click</button>
+        <button class="btn primary" id="pracDone" type="button">Done</button>
+      </div>
+    </div>
     <div id="playing" hidden><span id="playingLabel"></span><span class="sp"></span><button id="stopPlay" type="button">Stop</button></div>
     <div class="composer">
       <button id="listen" type="button">Listen</button>
