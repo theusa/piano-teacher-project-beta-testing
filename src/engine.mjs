@@ -468,8 +468,16 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
       if (!before.length) continue; // started after the repeat
       // count a pass only from notes of its own bars (an upbeat printed in another bar doesn't count)
       const own = (x) => x.bar === S.dbar[x.u];
-      const inP1 = before.filter((x) => own(x) && x.u >= R.p1[0] && x.u <= R.p1[1] && !(x.u >= R.p2[0] && x.u <= R.p2[1])).length >= 3;
-      const inP2 = before.filter((x) => own(x) && x.u >= R.p2[0] && x.u <= R.p2[1]).length >= 3;
+      // a pass counts only if the player really went through the section: notes from 3+ of its bars
+      // (a couple of notes that merely sound like the first ending don't count)
+      const barsIn = (lo, hi, notIn) => new Set(before.filter((x) => own(x) && x.u >= lo && x.u <= hi && !(notIn && x.u >= notIn[0] && x.u <= notIn[1])).map((x) => x.bar)).size;
+      const inP1 = barsIn(R.p1[0], R.p1[1], R.p2) >= 3;
+      const inP2 = barsIn(R.p2[0], R.p2[1]) >= 3;
+      if (!inP1 && !inP2) continue;
+      // and they must arrive in the next section from the end of this one (not from a stray match)
+      const lastBefore = before[before.length - 1];
+      if (!lastBefore || lastBefore.bar < R.toBar - 1) continue;
+      if (opts.startBar && opts.startBar >= R.afterBar) continue; // the player said they start after this repeat
       if (inP1 && inP2) continue; // played it twice
       const startBar = before[0].bar;
       if (startBar > R.toBar) continue;

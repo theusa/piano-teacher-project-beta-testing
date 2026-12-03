@@ -8,7 +8,7 @@ import { prepScore, analyze, measureLevels, shouldStop, loopWindow, priorities, 
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null };
 
@@ -163,7 +163,7 @@ async function handleFile(file, phrase) {
 }
 
 function analysisOpts() {
-  const o = { vol: app.settings.vol, marks: store.get('marks', {}), repeats: app.settings.repeats !== false };
+  const o = { vol: app.settings.vol, marks: store.get('marks', {}), repeats: app.settings.repeats !== false, startBar: app.startBar };
   if (app.startBar) o.startTimes = app.S.groups.filter((g) => g.bar === app.startBar).map((g) => g.t);
   return o;
 }
@@ -233,6 +233,7 @@ function liveCheck(T) {
     else if (live.phrase) opts.startTimes = app.S.groups.filter((g) => g.ubar === live.phrase.startU).map((g) => g.t);
     else if (app.startBar) opts.startTimes = app.S.groups.filter((g) => g.bar === app.startBar).map((g) => g.t);
     opts.prevSteps = live.steps || [];
+    opts.startBar = live.phrase?.fromBar || app.startBar;
     opts.repeats = app.settings.repeats !== false;
     const r = analyze(app.S, recent, liveHistory(), opts);
     live.steps = r.steps || live.steps;
@@ -804,6 +805,9 @@ const tools = [
   { name: 'start_practice', description: 'Start a guided practice loop on a few bars: the app plays them slowly, runs a metronome, listens to each try, counts clean repetitions and raises the tempo after three clean in a row. Use when the student wants to work on a spot.',
     inputSchema: { type: 'object', properties: { bar: { type: 'integer', description: 'printed bar number to centre the practice on' } }, required: ['bar'] },
     execute: async ({ bar }) => { const g = (app.take?.path ? app.S.groups.find((x) => x.bar === bar && app.take.path.some((st) => app.S.groups[st.sg].ubar === x.ubar)) : null) || app.S.groups.find((x) => x.bar === bar); if (!g) return 'No such bar.'; practice({ ubar: g.ubar, bar }); return `Practice started on the bars around ${bar}.`; } },
+  { name: 'set_start_bar', description: 'Set the bar the student will start playing from, so the app follows them from there (use when they say where they will start). bar = 0 clears it (back to automatic).',
+    inputSchema: { type: 'object', properties: { bar: { type: 'integer' } }, required: ['bar'] },
+    execute: async ({ bar }) => { if (!bar) { setStart(null); return 'Start bar cleared.'; } if (!app.bars[bar]) return 'No such bar.'; setStart(bar); ensureVisible(bar); return `Start set to bar ${bar}. The Listen button now says Listen from bar ${bar}.`; } },
   { name: 'show_bar', description: 'Scroll the score to a printed bar number and highlight it.', inputSchema: { type: 'object', properties: { bar: { type: 'integer' } }, required: ['bar'] },
     execute: async ({ bar }) => { showBar(bar); return `Showing bar ${bar}.`; } },
   { name: 'set_interrupts', description: 'Change when the app stops the student mid-piece. level: strict | balanced | flow. overrides: per category (pitch, missing, repeat, flow, rhythm, touch) one of always | never | auto.',
@@ -905,6 +909,7 @@ function offlineReply(text) {
   const t = text.toLowerCase();
   const m = app.take?.priorities[0]?.items[0];
   const bar = +(t.match(/bar\s*(\d+)/)?.[1] || 0);
+  if (/(start|begin)/.test(t) && bar && app.bars[bar]) { setStart(bar); ensureVisible(bar); return `Got it: start at bar ${bar}. Tap Listen from bar ${bar} when you're ready.`; }
   if (/slow|loop/.test(t) && (bar || m)) { const u = bar ? app.S.groups.find((g) => g.bar === bar)?.ubar : m.ubar; playPhrase(u, 'slow'); return 'Here it is slowly, three times. Follow the highlighted notes.'; }
   if (/(right|correct|how should)/.test(t) && (bar || m)) { const u = bar ? app.S.groups.find((g) => g.bar === bar)?.ubar : m.ubar; playPhrase(u, 'correct'); return 'This is how it goes as written.'; }
   if (/strict/.test(t)) { app.settings.level = 'strict'; saveSettings(); renderSettings(); return "Done. I'll stop you for most mistakes now."; }

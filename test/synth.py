@@ -129,6 +129,10 @@ def scenario(name, seconds_limit=None):
             last = e[7]
             n['on'] += shift
         truth.append(('stop and go', sorted(pausebars)))
+    if name == 'from22':
+        ev = [e for e in EV if 43 <= e[7] <= 50]
+        t0 = min(e[0] for e in ev)
+        notes = perform([[e[0] - t0 + 0.3] + e[1:] for e in ev])
     if name == 'clean':
         pass
     elif name == 'mistakes':
