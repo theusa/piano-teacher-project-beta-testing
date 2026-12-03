@@ -1,0 +1,33 @@
+
+#(define dump-port #f)
+#(define (open-dump name) (set! dump-port (open-output-file name)))
+#(define (loc-str ev)
+   (let ((o (ly:event-property ev 'origin)))
+     (if (ly:input-location? o)
+         (let ((l (ly:input-file-line-char-column o))) (format #f "~a:~a:~a" (cadr l) (caddr l) (cadddr l)))
+         "?")))
+#(define (mom ctx) (let ((m (ly:context-current-moment ctx))) (list (ly:moment-main m) (ly:moment-grace m))))
+#(define (Dump_engraver context)
+  (make-engraver
+    (acknowledgers
+      ((note-head-interface engraver grob source-engraver)
+        (let* ((ev (event-cause grob))
+               (p (ly:event-property ev 'pitch))
+               (d (ly:event-property ev 'duration))
+               (m (mom context))
+               (st (ly:context-find (ly:translator-context source-engraver) 'Staff))
+               (bar (ly:context-property context 'currentBarNumber))
+               (pos (ly:context-property context 'measurePosition)))
+          (if (ly:pitch? p)
+            (format dump-port "N ~a ~a ~a ~a ~a ~a ~a ~a ~a ~a\n"
+              (exact->inexact (car m)) (exact->inexact (cadr m))
+              (+ 60 (ly:pitch-semitones p))
+              (exact->inexact (ly:moment-main (ly:duration-length d)))
+              (ly:context-id st) bar (exact->inexact (ly:moment-main pos)) (loc-str ev)
+              (ly:pitch-notename p)
+              (ly:context-id (ly:translator-context source-engraver)))))))
+    (listeners
+      ((sustain-event engraver ev)
+        (format dump-port "P ~a ~a\n" (exact->inexact (car (mom context))) (ly:event-property ev 'span-direction)))
+      ((absolute-dynamic-event engraver ev)
+        (format dump-port "D ~a ~a\n" (exact->inexact (car (mom context))) (ly:event-property ev 'text))))))

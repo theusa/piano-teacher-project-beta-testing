@@ -1,0 +1,24 @@
+{
+  "id": "fur-elise",
+  "title": "Für Elise",
+  "composer": "Ludwig van Beethoven",
+  "catalog": "WoO 59",
+  "keyName": "A minor",
+  "keySig": [],
+  "meter": "3/8",
+  "tempo": { "marking": "Poco moto", "bpm": 150, "unit": "♪", "note": "Beethoven gave no metronome mark; ♪ = 150 is the app's reference tempo." },
+  "source": "Breitkopf & Härtel 1888 edition, engraved by the Mutopia Project (public domain)",
+  "checks": { "edRipple": true, "contrast": { "quiet": "A", "loud": "C" } },
+  "flatText": "Für Elise needs contrast. Keep the opening theme quiet and give the louder passages real weight.",
+  "sections": [
+    { "id": "A1", "name": "A theme", "from": 1, "to": 22, "about": "The famous theme: the E–D♯ ripple over broken chords in the left hand, pp, with repeats." },
+    { "id": "B", "name": "B section (F major)", "from": 23, "to": 37, "about": "A brighter melody in F major, then a run of fast thirty-second notes back to the theme.", "hard": true },
+    { "id": "A2", "name": "A theme (return)", "from": 38, "to": 58, "about": "The theme again, same notes as the opening." },
+    { "id": "C", "name": "C section (over low A)", "from": 59, "to": 76, "about": "Stormy: repeated low A's in the left hand under chords in the right.", "hard": true },
+    { "id": "T", "name": "Transition", "from": 77, "to": 81, "about": "A rising arpeggio and a chromatic descent back to the theme.", "hard": true },
+    { "id": "A3", "name": "A theme (final)", "from": 82, "to": 103, "about": "The theme one last time, ending quietly." }
+  ],
+  "learnOrder": ["A1", "B", "C", "T", "A2", "A3"],
+  "same": { "A2": "A1", "A3": "A1" },
+  "recordings": []
+}

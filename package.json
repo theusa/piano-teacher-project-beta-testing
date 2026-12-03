@@ -1,10 +1,10 @@
 {
   "name": "piano-coach",
   "private": true,
-  "version": "0.2.0",
-  "description": "Listens to a piano student play Für Elise and coaches them on their mistakes.",
+  "version": "0.8.0",
+  "description": "Listens to a piano student play and coaches them from a first look at a piece to performing it.",
   "scripts": {
-    "build": "esbuild src/main.mjs --bundle --format=iife --minify --target=es2020 --outfile=docs/app.js && cp public/* docs/",
+    "build": "esbuild src/main.mjs --bundle --format=iife --minify --target=es2020 --outfile=docs/app.js && rm -f docs/score.json docs/score.svg && cp -r public/* docs/",
     "serve": "npm run build && cd docs && python3 -m http.server 8765"
   },
   "dependencies": {

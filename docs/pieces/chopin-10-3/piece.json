@@ -1,0 +1,39 @@
+{
+  "id": "chopin-10-3",
+  "title": "Étude in E major",
+  "composer": "Frédéric Chopin",
+  "catalog": "Op. 10 No. 3",
+  "keyName": "E major: F♯, C♯, G♯, D♯",
+  "keySig": [6, 1, 8, 3],
+  "meter": "2/4",
+  "voices": true,
+  "tempo": { "marking": "Lento, ma non troppo", "bpm": 100, "unit": "♪", "note": "Chopin's own marking is ♪ = 100. Many pianists take it slower; set your own goal in the plan." },
+  "source": "MuseScore score 121437 (via the ASAP dataset), CC BY-NC-SA: fine for this free beta, not for a paid product",
+  "checks": {},
+  "flatText": "This étude lives on contrast: the theme is p and legato, the middle builds to ff, and the end fades to pp. Follow the markings.",
+  "sections": [
+    { "id": "A1", "name": "Theme", "from": 1, "to": 8, "about": "The melody is the top line of the right hand, under it the right hand also plays soft inner notes, and the left hand has a bass note and off-beat chords. p, legato. Stretto in bar 7, ritenuto in bar 8.",
+      "R": "The right hand plays two voices at once: the melody on top (mostly fingers 4 and 5) and the inner notes below. Hold each melody note for its full length while the inner notes move.",
+      "L": "Bass note, then the off-beat chords, lightly. The bass notes carry the harmony; the chords stay soft." },
+    { "id": "A2", "name": "Theme, rising to the climax", "from": 9, "to": 20, "about": "The theme again, climbing to ff in bar 17, held notes (tenuto) in bars 17–19, then a rallentando into pp at bar 20.",
+      "R": "Same two-voice right hand as the opening; from bar 16 the chords get thicker. Keep the melody on top all the way up to the ff.",
+      "L": "Bar 16 has the most notes in the whole theme: practice it alone until the left hand finds the chords without looking." },
+    { "id": "B1", "name": "Poco più animato", "from": 21, "to": 29, "about": "A little faster. A new, more restless idea, p." },
+    { "id": "B2", "name": "Forte and piano", "from": 30, "to": 37, "about": "Bars alternate between f and p. Make the contrast sudden.",
+      "R": "Thick chords in bars 32–33 and 36–37: learn the chord shapes before the tempo." },
+    { "id": "B3", "name": "Double notes, building to ff", "from": 38, "to": 45, "about": "Both hands in double notes from bar 38, growing to ff in bar 42.", "hard": true },
+    { "id": "B4", "name": "The big double-note passage", "from": 46, "to": 53, "about": "The hardest passage: double notes in both hands, f, cresc. e stretto from bar 51, ritenuto in bar 53. Expect it to take the most days.", "hard": true,
+      "R": "Learn it as chord shapes: play each pair of notes as a blocked shape and memorize how the shapes move before playing it as written.",
+      "L": "The left hand mirrors the right. Same approach: shapes first, then as written." },
+    { "id": "T", "name": "Calming down", "from": 54, "to": 61, "about": "Back in tempo, the storm dies away: smorzando e rallentando into the return of the theme." },
+    { "id": "A3", "name": "Theme returns and ending", "from": 62, "to": 77, "about": "Tempo I: the second half of the theme again (like bars 9–21), then the quiet ending, pp from bar 73.",
+      "R": "Mostly the same as bars 9–20: once those are solid, this goes quickly." }
+  ],
+  "learnOrder": ["A1", "A2", "B4", "B3", "B1", "B2", "T", "A3"],
+  "same": { "A3": "A2" },
+  "recordings": [
+    { "who": "Maurizio Pollini", "q": "Chopin Etude Op 10 No 3 Pollini" },
+    { "who": "Murray Perahia", "q": "Chopin Etude Op 10 No 3 Perahia" },
+    { "who": "Vladimir Ashkenazy", "q": "Chopin Etude Op 10 No 3 Ashkenazy" }
+  ]
+}

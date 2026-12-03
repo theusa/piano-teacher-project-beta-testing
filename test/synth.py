@@ -7,7 +7,7 @@ from scipy.signal import fftconvolve
 
 SR = 22050
 rng = np.random.default_rng(7)
-score = json.load(open('/home/claude/piano-teacher-project-beta-testing/public/score.json'))
+score = json.load(open('/home/claude/piano-teacher-project-beta-testing/public/pieces/fur-elise/score.json'))
 EV = score['events']
 
 def tone(midi, dur, vel):

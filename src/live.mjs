@@ -20,9 +20,15 @@ export class LiveListener {
     this.model = model; this.onNotes = onNotes; this.onTick = onTick; this.onLevel = onLevel;
     this.k = 2 ** (-cents / 1200);
     this.buf = new Float32Array(SR * 900); this.len = 0;
-    this.notes = []; this.on = false; this.stats = { inferMs: [], lagMs: [] };
+    this.notes = []; this.on = false; this.stats = { inferMs: [], lagMs: [] }; this.quiet = [];
   }
   get time() { return this.len / SR; }
+  // ignore what the microphone hears while the coach is talking (its own voice through the speaker)
+  hush(on) {
+    const q = this.quiet, last = q[q.length - 1];
+    if (on) { if (!last || last[1] !== Infinity) q.push([this.time - 0.05, Infinity]); }
+    else if (last && last[1] === Infinity) last[1] = this.time + 0.35;
+  }
   async start() {
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
     const Ctx = window.AudioContext || window.webkitAudioContext;
@@ -87,6 +93,7 @@ export class LiveListener {
     for (const n of raw) {
       const onT = n.startTimeSeconds * k + w0;
       if (onT > T - LOOKAHEAD || onT < T - recent || onT < 0) continue;
+      if (this.quiet.some(([a, b]) => onT >= a && onT <= b)) continue;
       if (this.notes.some((m) => m.p === n.pitchMidi && Math.abs(m.on - onT) < 0.08)) continue;
       const note = { on: onT, off: onT + n.durationSeconds * k, p: n.pitchMidi, v: n.amplitude, seenAt: T };
       this.notes.push(note); fresh.push(note);

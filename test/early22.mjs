@@ -2,7 +2,7 @@
 import fs from 'fs'; import { createRequire } from 'module'; const require = createRequire(import.meta.url);
 const BP = require('../node_modules/@spotify/basic-pitch');
 import { prepScore, analyze, pickLiveStop } from '../src/engine.mjs';
-const S = prepScore(JSON.parse(fs.readFileSync('public/score.json')));
+const S = prepScore(JSON.parse(fs.readFileSync('public/pieces/fur-elise/score.json')));
 const { frames, onsets } = JSON.parse(fs.readFileSync('test/f22_post.json'));
 const all = BP.noteFramesToTime(BP.outputToNotesPoly(frames, onsets, 0.5, 0.3, 5, true, null, null, true, 11)).map(n=>({on:n.startTimeSeconds,off:n.startTimeSeconds+n.durationSeconds,p:n.pitchMidi,v:n.amplitude})).sort((a,b)=>a.on-b.on);
 for (const startBar of [null, 22]) {

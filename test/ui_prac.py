@@ -7,7 +7,7 @@ async def main():
         pg = await ctx.new_page(); logs=[]
         pg.on('pageerror', lambda e: logs.append('PAGEERROR '+str(e)))
         pg.on('console', lambda m: logs.append('ERR '+m.text) if m.type=='error' and 'TUNNEL' not in m.text and '404' not in m.text else None)
-        await pg.goto('http://localhost:8765/index.html'); await pg.evaluate('localStorage.clear()'); await pg.reload(); await pg.wait_for_timeout(5000)
+        await pg.goto('http://localhost:8765/index.html?piece=fur-elise'); await pg.evaluate('localStorage.clear()'); await pg.reload(); await pg.wait_for_timeout(5000)
         await pg.set_input_files('#file', 'test/mist.wav')
         for i in range(120):
             await pg.wait_for_timeout(2000)

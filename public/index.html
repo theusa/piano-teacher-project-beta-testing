@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Für Elise Coach</title>
+<title>Piano coach</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@600&family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,500;6..72,600&display=swap" rel="stylesheet">
 <style>
@@ -149,6 +149,37 @@ body.dev #dev{display:flex}
 #dev #devStats{flex:1}
 #ver{color:var(--mute)}
 .tag{font-size:12px;border-radius:99px;padding:2px 8px;background:var(--chip);color:var(--mute);margin-left:auto;flex:none}
+
+/* learning plan */
+#plan{border-bottom:1px solid var(--line);padding:10px 14px 12px;background:var(--panel, transparent);flex:none;max-height:46%;overflow:auto}
+#plan .phead{all:unset;cursor:pointer;display:flex;gap:8px;align-items:center;width:100%;font-size:12px;color:var(--mute)}
+#plan .phead .tw{margin-left:auto}
+#plan .chip,.stages .chip{font-size:11px;border-radius:99px;padding:1px 8px;background:var(--chip);color:var(--ink)}
+#plan .pt{font-weight:600;margin:4px 0 2px;font-size:15px}
+#plan .ph{margin:4px 0;font-size:14px;line-height:1.45}
+#plan .links{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0;font-size:14px}
+#plan details.why{font-size:13px;color:var(--mute);margin:4px 0}
+#plan details.why summary{cursor:pointer}
+.ev{font-size:13px;color:var(--mute)}
+.ev.study b{color:var(--ink)}
+.nudge{border-top:1px solid var(--line);margin-top:10px;padding-top:8px}
+.nudge .h{font-weight:600;font-size:13px}
+.dlg.wide{max-width:680px}
+#planBody h3{font-size:14px;margin:16px 0 6px}
+.stages{display:grid;gap:4px}
+.srow{all:unset;cursor:pointer;display:grid;grid-template-columns:56px 1fr auto;gap:8px;align-items:center;font-size:14px;padding:3px 0}
+.srow .sb{color:var(--mute);font-variant-numeric:tabular-nums}
+.chip.st-new{background:light-dark(#f1e4d0,#4a3a22)}.chip.st-notes{background:light-dark(#f4ecc4,#4a4320)}.chip.st-together{background:light-dark(#e0efcf,#2f4424)}.chip.st-tempo{background:light-dark(#cfe7ea,#1f4247)}.chip.st-music{background:light-dark(#d9dcf3,#2c3058)}.chip.st-polished{background:light-dark(#cfe9d6,#1f4a2c)}
+.srowd{border-bottom:1px solid var(--line);padding:4px 0}
+.srowd summary{cursor:pointer;display:flex;gap:8px;align-items:baseline;font-size:14px}
+.srowd .ic{width:16px;flex:none;color:var(--mute)}
+.srowd.done summary{color:var(--mute)}
+.srowd.cur summary{font-weight:600}
+.srowd p{font-size:14px;margin:6px 0 6px 24px}
+.srowd .actions{margin-left:24px}
+#pieceList .piece{all:unset;box-sizing:border-box;cursor:pointer;display:flex;align-items:center;width:100%;padding:10px 0;border-bottom:1px solid var(--line)}
+#pieceList .piece.on b{text-decoration:underline}
+.muted{color:var(--mute)}
 @media (max-width:860px){
   body{overflow:auto}
   main{grid-template-columns:1fr;grid-template-rows:auto 1fr;height:auto;min-height:calc(100svh - 61px)}
@@ -164,9 +195,10 @@ body.dev #dev{display:flex}
 </head>
 <body data-mode="idle">
 <header class="top">
-  <div><h1>Für Elise</h1></div>
-  <span class="by">Beethoven, WoO 59 · your piano coach</span>
+  <div><h1 id="pieceTitle">Piano coach</h1></div>
+  <span class="by" id="pieceBy"></span>
   <span class="sp"></span>
+  <button class="ib" id="planBtn" type="button" aria-label="Your plan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6l1 1 2-2M4 12l1 1 2-2"/><circle cx="5" cy="18" r="1"/></svg><span class="lbl">Plan</span></button>
   <button class="ib" id="pieces" type="button" aria-label="Pieces"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/></svg><span class="lbl">Pieces</span></button>
   <button class="ib" id="gear" type="button" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="lbl">Settings</span></button>
 </header>
@@ -178,6 +210,7 @@ body.dev #dev{display:flex}
     <div class="legend"><span><i style="background:var(--red)"></i>Mistake</span><span><i style="background:#e08a1e"></i>Missed</span><span><i style="background:#1f56c4"></i>Fixed / playing</span></div>
   </section>
   <aside aria-label="Coach">
+    <div id="plan" hidden aria-label="Your plan"></div>
     <div id="log" aria-live="polite"></div>
     <div id="practice" hidden>
       <div class="prow"><b id="pracBars"></b><span id="pracTempo"></span><span id="pracDots" aria-label="clean in a row"></span></div>
@@ -207,8 +240,9 @@ body.dev #dev{display:flex}
 <dialog id="settings"><div class="dlg">
   <h2>Settings</h2>
   <p>When should I stop you? Big mistakes stop you mid-piece; everything else waits for the end.</p>
-  <div class="seg" id="level"><button type="button" data-v="strict">Strict</button><button type="button" data-v="balanced">Balanced</button><button type="button" data-v="flow">Let me play</button></div>
+  <div class="seg" id="level"><button type="button" data-v="auto">Match my stage</button><button type="button" data-v="strict">Strict</button><button type="button" data-v="balanced">Balanced</button><button type="button" data-v="flow">Let me play</button></div>
   <p id="levelNote"></p>
+  <div class="row"><label for="voice">Voice coach <span class="hint">talks you through each mistake, what to practice, and how each try went, so your hands can stay on the keys</span></label><input type="checkbox" id="voice"></div>
   <div id="cats"></div>
   <div class="row"><span>Soft &amp; loud<span class="hint" id="volStatus">Not calibrated</span></span><button class="btn primary" id="openVol" type="button">Calibrate soft &amp; loud</button></div>
   <div class="row"><span>Tuning<span class="hint" id="pianoStatus">Standard pitch</span></span><button class="btn" id="openCal" type="button">Quick tune</button></div>
@@ -221,7 +255,7 @@ body.dev #dev{display:flex}
     <div class="row"><label for="model">Claude model</label><select id="model" class="field sm"><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-haiku-5-5">Haiku 5.5 (faster)</option><option value="claude-opus-5-5">Opus 5.5</option></select></div>
   </div>
   <div class="row"><label for="devToggle">Developer view <span class="hint">timing, and save takes to send back</span></label><input type="checkbox" id="devToggle"></div>
-  <div class="row" id="speakRow" hidden><label for="speak">Read my messages out loud</label><input type="checkbox" id="speak"></div>
+
   <div class="foot"><button class="btn primary" id="closeSettings" type="button">Done</button></div>
 </div></dialog>
 
@@ -247,10 +281,17 @@ body.dev #dev{display:flex}
 
 <dialog id="piecesDlg"><div class="dlg">
   <h2>Your pieces</h2>
-  <div class="piece"><div><b>Für Elise</b><br><span style="color:var(--mute);font-size:14px">Beethoven, WoO 59 · full piece, 103 bars</span></div><span class="tag">Ready</span></div>
+  <div id="pieceList"></div>
   <div class="piece off"><div><b>Add a piece from a photo</b><br><span style="color:var(--mute);font-size:14px">Snap your sheet music and I'll read it into a score I can follow.</span></div><span class="tag">Coming next</span></div>
-  <p>This trial covers Für Elise only, so the feedback can be checked against a verified score (Breitkopf &amp; Härtel 1888 edition, engraved by the Mutopia Project).</p>
+  <p id="pieceSource" class="muted"></p>
   <div class="foot"><button class="btn primary" id="closePieces" type="button">Close</button></div>
+</div></dialog>
+
+<dialog id="planDlg"><div class="dlg wide">
+  <h2>Your plan</h2>
+  <p class="muted">From the first look at the piece to playing it for people. I start with what I'd do as your teacher; you can start any step, skip one, or come back to it.</p>
+  <div id="planBody"></div>
+  <div class="foot"><button class="btn primary" id="closePlan" type="button">Close</button></div>
 </div></dialog>
 
 <script src="app.js"></script>

@@ -1,4 +1,4 @@
-// Für Elise feedback engine: align transcribed notes to the score, then explain mistakes by core cause.
+// Piano feedback engine: align transcribed notes to the score, then explain mistakes by core cause.
 // Pure functions; used by the browser app and the Node test harness.
 
 // Dynamic markings in force: the edition's, overridden by the player's own (bar -> mark).
@@ -14,11 +14,19 @@ export function dynamicMarks(S, user = {}) {
   });
 }
 
-// Für Elise's sections (printed bar numbers)
-export const SECTIONS = [
+// Sections of the piece being played (printed bar numbers). Für Elise's by default; the app
+// replaces them with the loaded piece's own (setPiece).
+export let SECTIONS = [
   { name: 'A theme', from: 1, to: 22 }, { name: 'B section (F major)', from: 23, to: 37 }, { name: 'A theme (return)', from: 38, to: 58 },
   { name: 'C section (over low A)', from: 59, to: 76 }, { name: 'Transition', from: 77, to: 81 }, { name: 'A theme (final)', from: 82, to: 103 },
 ];
+// piece-specific knowledge: key signature, which piece-specific checks apply, wording
+export let PIECE = { id: 'fur-elise', title: 'Für Elise', keySig: [], checks: { edRipple: true, contrast: { quiet: 'A', loud: 'C', loudFrom: 59 } },
+  flatText: 'Für Elise needs contrast. Keep the opening theme quiet and give the louder passages real weight.' };
+export function setPiece(meta) {
+  PIECE = { keySig: [], checks: {}, ...meta };
+  SECTIONS = (meta.sections || []).map((s) => ({ id: s.id, name: s.name, from: s.from, to: s.to }));
+}
 
 export const CATS = {
   pitch: 'Wrong notes',
@@ -41,6 +49,7 @@ export const TYPES = {
   hand_dropout:     { sev: .70, cat: 'missing', label: 'Hand dropped out' },
   missed_accidental:{ sev: .60, cat: 'pitch',   label: 'Missed accidental' },
   carried_accidental:{sev: .60, cat: 'pitch',   label: 'Carried a sharp too far' },
+  missed_key_sig:   { sev: .65, cat: 'pitch',   label: 'Forgot the key signature' },
   restart:          { sev: .55, cat: 'repeat',  label: 'Went back and restarted' },
   wrong_note:       { sev: .50, cat: 'pitch',   label: 'Wrong note' },
   rhythm:           { sev: .50, cat: 'rhythm',  label: 'Rhythm figure off' },
@@ -75,7 +84,7 @@ const hand = (h) => (h === 0 ? 'right hand' : 'left hand');
 
 // ---------- score preparation ----------
 export function prepScore(score) {
-  const ev = score.events.map((e, i) => ({ i, t: e[0], p: e[1], d: e[2], h: e[3], bar: e[4], k: e[5], grace: !!e[6], ubar: e[7] }));
+  const ev = score.events.map((e, i) => ({ i, t: e[0], p: e[1], d: e[2], h: e[3], bar: e[4], k: e[5], grace: !!e[6], ubar: e[7], role: e[8] ?? null }));
   const groups = [];
   for (const e of ev) {
     const g = groups[groups.length - 1];
@@ -538,6 +547,15 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
           (S.ev.some((x) => x.ubar === e.ubar && x.t < e.t && x.p === n.p) ? ` The ${noteName(n.p).replace(/\d+$/, '')} earlier in the bar doesn't carry over: this one is ${noteName(e.p).replace(/\d+$/, '')}.` : '') }));
       continue;
     }
+    const KS = PIECE.keySig || [];
+    if (Math.abs(d) === 1 && KS.includes(pc(e.p)) && !BLACK.has(pc(n.p)) && !S.ev.some((x) => x.ubar === e.ubar && x.t < e.t && pc(x.p) === pc(n.p))) {
+      M.push(mk('missed_key_sig', { ...base, conf: lowConf, text: `Bar ${e.bar}: ${noteName(n.p)} instead of ${noteName(e.p)}. ${NAMES[pc(e.p)]} is in the key signature${PIECE.keyName ? ` (${PIECE.keyName})` : ''}, so every ${NAMES[pc(n.p)]} is sharp unless the score says otherwise.` }));
+      continue;
+    }
+    if (Math.abs(d) === 1 && KS.includes(pc(n.p)) && !BLACK.has(pc(e.p))) {
+      M.push(mk('missed_accidental', { ...base, conf: lowConf, text: `Bar ${e.bar}: the score has a natural here, ${noteName(e.p)}; you played the key signature's ${noteName(n.p)}.` }));
+      continue;
+    }
     if (Math.abs(d) <= 2 && BLACK.has(pc(e.p)) && !BLACK.has(pc(n.p)) && Math.abs(d) === 1) {
       M.push(mk('missed_accidental', { ...base, conf: lowConf, text: `Bar ${e.bar}: the score has ${noteName(e.p)}; you played ${noteName(n.p)}. The accidental was missed.` }));
       continue;
@@ -736,7 +754,10 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
         const ds = es[i].t - es[i - 1].t, dp = pr.matched.get(es[i].i).on - pr.matched.get(es[i - 1].i).on;
         if (ds > 0) iois.push({ ds, dp, a: es[i - 1], b: es[i] });
       }
-      const sx = iois.filter((x) => Math.abs(x.ds - 0.0625) < 1e-6).map((x) => x.dp);
+      // a gap several times the others is a pause (reported as a hesitation), not unevenness
+      const sx0 = iois.filter((x) => Math.abs(x.ds - 0.0625) < 1e-6).map((x) => x.dp);
+      const sxm = [...sx0].sort((a, b) => a - b)[sx0.length >> 1];
+      const sx = sx0.filter((d) => d < sxm * 3);
       if (sx.length >= 4) {
         const m = sx.reduce((a, b) => a + b, 0) / sx.length;
         const cv = Math.sqrt(sx.reduce((a, b) => a + (b - m) ** 2, 0) / sx.length) / m;
@@ -754,12 +775,16 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
     }
   }
   // hands together
-  const apart = {};
+  const apart = {}, together = {};
   for (const g of S.groups) {
     const r = g.ev.find((e) => e.h === 0 && pr.matched.get(e.i)?.p === e.p), l = g.ev.find((e) => e.h === 1 && pr.matched.get(e.i)?.p === e.p);
-    if (r && l) { const d = pr.matched.get(l.i).on - pr.matched.get(r.i).on; if (Math.abs(d) > 0.075) (apart[Math.floor((g.ubar - 1) / 4)] ||= []).push({ g, d, t: pr.matched.get(r.i).on }); }
+    if (r && l) {
+      const w = Math.floor((g.ubar - 1) / 4); together[w] = (together[w] || 0) + 1;
+      const d = pr.matched.get(l.i).on - pr.matched.get(r.i).on; if (Math.abs(d) > 0.075) (apart[w] ||= []).push({ g, d, t: pr.matched.get(r.i).on });
+    }
   }
-  for (const v of Object.values(apart)) if (v.length >= 2) {
+  // a habit, not a stray pairing: at least two, and at least a quarter of the places the hands meet in those bars
+  for (const [w, v] of Object.entries(apart)) if (v.length >= 2 && v.length >= together[w] * 0.25) {
     const late = v.filter((x) => x.d > 0).length >= v.length / 2 ? 'left' : 'right';
     const avg = Math.round(v.reduce((a, x) => a + Math.abs(x.d), 0) / v.length * 1000);
     M.push(mk('hands_apart', { bar: v[0].g.bar, ubar: v[0].g.ubar, t: v[0].t, conf: 0.65, keys: v.flatMap((x) => x.g.ev.map((e) => e.k)),
@@ -787,6 +812,30 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
       if (nb.length < 6) continue;
       if (lev(n) > med(nb) + 7) M.push(mk('accent', { bar: e.bar, ubar: e.ubar, t: n.on, keys: [e.k], conf: 0.55, text: `Bar ${e.bar}: ${noteName(e.p)} jumped out much louder than the notes around it.` }));
     }
+  }
+
+  // --- melody over the inner voice in the same hand (scores that mark which notes are the melody)
+  if (S.ev.some((e) => e.role === 1)) {
+    const win = {};
+    for (const g of S.groups) {
+      if (g.ev.some((e) => e.h === 1) || g.ubar < out.coverage.fromU || g.ubar > out.coverage.toU) continue; // a left-hand strike would mix in
+      const rh = g.ev.filter((e) => e.h === 0 && !e.grace); if (!rh.length) continue;
+      const n = rh.map((e) => pr.matched.get(e.i)).find((n) => n && n.db != null && n.db > -100 && !n.ghost); if (!n) continue;
+      const w = (win[Math.floor((g.ubar - 1) / 4)] ||= { mel: [], inn: [], g });
+      if (rh.some((e) => e.role === 1 && pr.matched.get(e.i)?.p === e.p)) w.mel.push(n.db); else if (rh.every((e) => e.role === 2)) w.inn.push(n.db);
+    }
+    let run = null;
+    const flush = () => { if (run) M.push(mk('voicing', { bar: run.g.bar, ubar: run.g.ubar, t: pr.matched.get(run.g.ev[0].i)?.on, conf: 0.6, span: [run.g.ubar, run.lastU],
+      text: `Bars ${run.g.bar}–${run.lastBar}: the melody didn't sing above the inner voice. The melody notes came out ${run.diff < 0.5 ? 'no louder than' : 'only about ' + run.diff.toFixed(0) + ' dB louder than'} the inner notes in between. Put the weight of the hand into the fingers playing the melody and keep the inner notes light and close to the keys.` })); run = null; };
+    for (const k of Object.keys(win).map(Number).sort((a, b) => a - b)) {
+      const w = win[k];
+      if (w.mel.length < 3 || w.inn.length < 3) { flush(); continue; }
+      const diff = med(w.mel) - med(w.inn);
+      const lastG = S.groups.filter((g) => Math.floor((g.ubar - 1) / 4) === k).pop();
+      if (diff < 1.5) { if (run && k === run.k + 1) { run.k = k; run.lastU = lastG.ubar; run.lastBar = lastG.bar; run.diff = Math.min(run.diff, diff); } else { flush(); run = { k, g: w.g, lastU: lastG.ubar, lastBar: lastG.bar, diff }; } }
+      else flush();
+    }
+    flush();
   }
 
   // --- dynamics against the score's markings, using this piano's calibrated soft/loud levels
@@ -853,14 +902,15 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
       dyn.sections = merged.filter((m) => m.L.length >= 12).map((m) => ({ name: m.sec.name, from: m.sec.from, to: m.sec.to, b0: Math.min(...m.bars), b1: Math.max(...m.bars), level: pct(m.L, 0.5), cal: opts.vol && opts.vol.loud > opts.vol.soft + 3 ? Math.max(0, Math.min(1, (pct(m.L, 0.5) - opts.vol.soft) / (opts.vol.loud - opts.vol.soft))) : null }));
       const t0 = lv[0].n.on;
       if (dyn.range < 5 && rh.length >= 30) M.push(mk('flat_dynamics', { bar: lv[0].e.bar, ubar: lv[0].e.ubar, t: t0, conf: 0.6,
-        text: `Almost everything came out at one volume: only about ${dyn.range.toFixed(0)} dB between your softer and louder notes. Für Elise needs contrast. Keep the opening theme quiet and give the louder passages real weight.` }));
-      const A = dyn.sections.filter((x) => x.name.startsWith('A')), Cs = dyn.sections.filter((x) => x.name.startsWith('C'));
+        text: `Almost everything came out at one volume: only about ${dyn.range.toFixed(0)} dB between your softer and louder notes. ${PIECE.flatText || 'Follow the markings: let the soft passages be really soft and give the loud ones real weight.'}` }));
+      const CT = PIECE.checks?.contrast;
+      const A = CT ? dyn.sections.filter((x) => x.name.startsWith(CT.quiet)) : [], Cs = CT ? dyn.sections.filter((x) => x.name.startsWith(CT.loud)) : [];
       if (A.length && Cs.length && Cs[0].level - A[0].level < 2) M.push(mk('section_contrast', { bar: Cs[0].from, ubar: lv.find((x) => x.e.bar >= Cs[0].from)?.e.ubar, t: lv.find((x) => x.e.bar >= Cs[0].from)?.n.on, conf: 0.6,
         text: `The stormy section from bar ${Cs[0].from} came out ${Cs[0].level <= A[0].level ? 'no louder than' : 'barely louder than'} the opening theme. Pianists generally play the theme quietly and let this section build to forte.` }));
       // E–D♯ ripple: both notes should be the same, quiet level
       const eL = lv.filter((x) => x.e.h === 0 && x.e.p === 76 && (x.e.nextSame?.p === 75 || x.e.prevSame?.p === 75)).map((x) => x.n.db);
       const dL = lv.filter((x) => x.e.h === 0 && x.e.p === 75).map((x) => x.n.db);
-      if (eL.length >= 6 && dL.length >= 6) {
+      if (PIECE.checks?.edRipple && eL.length >= 6 && dL.length >= 6) {
         const diff = pct(eL, 0.5) - pct(dL, 0.5) - 0.1; // pitch tilt between E and D♯ is negligible
         if (Math.abs(diff) > 5) { const x = lv.find((x) => x.e.p === 75); M.push(mk('uneven_volume', { bar: x.e.bar, ubar: x.e.ubar, t: x.n.on, conf: 0.6,
           text: `In the E–D♯ figure the ${diff > 0 ? 'D♯' : 'E'} came out about ${Math.abs(diff).toFixed(0)} dB softer than the ${diff > 0 ? 'E' : 'D♯'}. Aim for an even, quiet ripple: keep the hand still and let both fingers drop the same distance.` })); }
@@ -886,6 +936,14 @@ export function analyze(S, rawNotes, history = {}, opts = {}) {
   out.mistakes = M.filter((m) => { const k = m.type + '|' + m.ubar + '|' + (m.played[0] ?? ''); if (seenK.has(k)) return false; seenK.add(k); return true; })
     .sort((a, b) => (a.t ?? 0) - (b.t ?? 0));
   out.matchedCount = [...pr.matched.values()].length;
+  // per playthrough bar: notes expected and played right, by hand (the learning plan reads this)
+  out.barStats = {};
+  for (const e of S.ev) {
+    if (e.grace || e.ubar < out.coverage.fromU || e.ubar > out.coverage.toU) continue;
+    const o = (out.barStats[e.ubar] ||= { bar: e.bar, exp: [0, 0], hit: [0, 0] });
+    o.exp[e.h]++;
+    const n = pr.matched.get(e.i); if (n && n.p === e.p) o.hit[e.h]++;
+  }
   out.expectedCount = S.ev.filter((e) => e.ubar >= out.coverage.fromU && e.ubar <= out.coverage.toU).length;
   out.priorities = priorities(out.mistakes);
   out.ctxHistory = {};
@@ -913,6 +971,12 @@ export function shouldStop(m, settings) {
   if (m.type === 'self_corrected') return false;
   if (m.conf < 0.65) return false;
   if (ov === 'always') return m.sev >= 0.3;
+  // "match my stage": what to stop for depends on how far along this passage is (see journey.mjs)
+  if (settings.level === 'auto' && settings.policyFor) {
+    const pol = settings.policyFor(m.bar);
+    if (pol?.stop) return pol.stop.includes(m.type);
+    if (pol?.level) return m.sev >= LEVELS[pol.level];
+  }
   return m.sev >= (LEVELS[settings.level] ?? 0.65);
 }
 

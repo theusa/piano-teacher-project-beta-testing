@@ -2,7 +2,7 @@
 // to measure how long after a mistake the app decides to stop.
 import fs from 'fs';
 import { prepScore, analyze, shouldStop } from '../src/engine.mjs';
-const S = prepScore(JSON.parse(fs.readFileSync('public/score.json')));
+const S = prepScore(JSON.parse(fs.readFileSync('public/pieces/fur-elise/score.json')));
 const wins = JSON.parse(fs.readFileSync('test/stream_out.json'));
 const level = process.argv[2] || 'balanced';
 const settings = { level, overrides: {} };
