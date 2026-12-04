@@ -48,6 +48,12 @@ def scenario(name):
             for n in notes:
                 if n['on'] >= t0: n['on'] += 2.2
             truth.append(('stop_and_go', bar))
+    elif name.startswith('bars'):  # bars<from>-<to>: both hands, ♪ = 50, starting right away
+        a, b = map(int, name[4:].split('-'))
+        ev = [e for e in EV if a <= e[4] <= b and not (e[4] == a and e[0] < min(x[0] for x in EV if x[4] == a) - 1e-9)]
+        notes = perform(ev, 50)
+        t0 = min(n['on'] for n in notes) - 0.5
+        for n in notes: n['on'] -= t0
     else:
         raise SystemExit('unknown scenario')
     return notes, truth

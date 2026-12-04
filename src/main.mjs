@@ -10,7 +10,7 @@ import { newJourney, recordTake, recordPractice, buildPlan, currentStep, allStat
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.8.0';
+const VERSION = '0.8.1';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null, piece: null, J: null };
 
@@ -189,7 +189,8 @@ function runAnalysis(notes, audio, kind, phrase) {
   sessions.push({ at: take.at, kind, from: r.coverage?.fromBar, to: r.coverage?.toBar, n: r.mistakes.filter((m) => m.conf >= 0.6).length, top: (r.priorities || []).map((p) => p.label) });
   store.set('sessions', sessions.slice(-30));
   app.takes.push(take); app.take = take;
-  markTake(take);
+  const blind = app.act?.kind === 'selfcheck' && app.act.phase === 'play'; // the student says where it went wrong before seeing anything
+  if (!blind) markTake(take);
   if (!phrase) noteTakeForPlan(take);
   // does the piano sound out of tune compared with what we assume?
   try { take.tuneResidual = estimateTuning(audio, SR, notes, cents()); } catch {}
@@ -290,8 +291,10 @@ async function stopLive(reason, stopper) {
   devTick(take);
   if (reason === 'stop' && stopper) {
     const m = take.mistakes.find((x) => x.type === stopper.type && x.bar === stopper.bar) || stopper;
+    if (app.act?.kind === 'selfcheck') { coach(`I stopped you at bar ${m.bar}: it sounded like you lost your place.`, { quiet: true }); app.act.onTake(take); return; }
     markTake(take, m);
     interruptCard(m, take, L.stopInfo);
+    if (app.act?.onTake) { app.act.onTake(take); return; }
     if (voiceOn()) {
       // talk them through it, then go straight into practicing the spot
       await speak(`Let's stop there. ${m.label}. ${m.text} ${practiceTip(m)} I'll play it for you, then you play it with the click.`);
@@ -621,7 +624,8 @@ function planLevelUp() {
   P.idx = (P.idx || 0) + 1;
   if (P.idx < P.chunks.length) {
     [prac.startU, prac.endU] = P.chunks[P.idx]; Object.assign(prac, chunkBars(prac)); renderPractice(); showRange(prac.fromBar, prac.toBar);
-    const whole = P.idx === P.chunks.length - 1 && P.chunks.length > 2;
+    const whole = !P.alternate && P.idx === P.chunks.length - 1 && P.chunks.length > 2;
+    if (P.alternate) { pracSay(`Three clean. Switch: bars ${prac.fromBar}–${prac.toBar}.`); return; }
     pracSay(whole ? `Three clean. Now the whole passage, bars ${prac.fromBar}–${prac.toBar}, same tempo.` : `Three clean. Next: bars ${prac.fromBar}–${prac.toBar}.`);
     return;
   }
@@ -714,6 +718,7 @@ async function reportTake(take, { live }) {
   const cov = take.coverage;
   setTimeout(() => suggestTuning(take), 400);
   if (!cov) { coach(`I couldn't match what I heard to ${app.piece.title}. Is the piano close to the microphone? Try again a little closer.`); return; }
+  if (app.act?.onTake && app.act.onTake(take)) return;
   // at early stages, only what matters now; the rest is listed as saved for later
   const shown = isShown;
   const later = take.mistakes.filter((m) => m.conf >= 0.6 && m.type !== 'self_corrected' && !shown(m));
@@ -1097,6 +1102,7 @@ function renderPlan() {
   box.hidden = !app.J.declared;
   if (!app.J.declared) return;
   box.replaceChildren();
+  if (app.act) { box.hidden = false; actPanel(box); return; }
   const states = allStates(app.piece, app.J, planCtx());
   const head = el('button', 'phead'); head.type = 'button';
   const [i, n] = st ? stepIndex(st) : [P.length, P.length];
@@ -1110,11 +1116,7 @@ function renderPlan() {
   box.appendChild(el('div', 'pt', st.title));
   if (app.planCollapsed) return;
   box.appendChild(el('p', 'ph', st.how));
-  if (st.action.kind === 'listen' && app.piece.recordings?.length) {
-    const r = el('div', 'links');
-    for (const x of app.piece.recordings) { const a = el('a', '', x.who); a.href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(x.q); a.target = '_blank'; a.rel = 'noopener'; r.appendChild(a); }
-    box.appendChild(r);
-  }
+  if (st.action.recordings) recordingLinks(box);
   const why = el('details', 'why'); why.appendChild(el('summary', '', 'Why this step'));
   why.appendChild(el('p', '', st.why));
   why.appendChild(evidenceEl(st.ev));
@@ -1132,26 +1134,21 @@ function evidenceEl(ev) {
 }
 function stepButtons(st, compact) {
   const k = st.action.kind, B = [];
-  const startLabel = { practice: 'Start', play: 'Start playing', listen: 'Hear the opening', sections: 'Show me the sections', show: 'Show me', goal: null, calibrate: 'Calibrate', alternate: null, none: null }[k];
+  const startLabel = { practice: 'Start', play: 'Start playing', listen: null, quiz: st.action.quiz === 'listenQuiz' ? 'Start the listening check' : 'Start', tryout: 'Start', memory: 'Start', selfcheck: 'Start', sections: 'Show me the sections', show: 'Show me', goal: null, calibrate: 'Calibrate', alternate: 'Start', none: null }[k];
   if (startLabel) B.push({ label: startLabel, primary: true, fn: () => startStep(st) });
   if (k === 'goal') {
     const b0 = app.piece.tempo?.bpm || goalBpm();
     for (const f of [1, 0.9, 0.8, 0.7]) B.push({ label: `♪ = ${Math.round(b0 * f)}${f === 1 ? ' (marked)' : ''}`, primary: f === 1, fn: () => { app.J.goalBpm = Math.round(b0 * f); saveJ(); coach(`Goal tempo: ♪ = ${app.J.goalBpm}.`, { quiet: true }); afterPlanChange(); } });
   }
-  if (k === 'alternate') for (const id of st.action.secs) { const s = app.piece.sections.find((x) => x.id === id); B.push({ label: `Bars ${s.from}–${s.to}`, fn: () => practiceSection(s, st) }); }
   if (st.manual || k === 'none' || k === 'listen' || k === 'sections' || k === 'show') B.push({ label: 'Done', primary: !startLabel, fn: () => markDone(st) });
   if (st.status === 'todo') B.push({ label: 'Skip', fn: () => skipStep(st) });
   if (compact) B.push({ label: 'See all steps', fn: openPlan });
   return B;
 }
-function practiceSection(s, st) {
-  const u = ubarsFor(s.from, s.to);
-  const pct = Math.max(0.5, Math.min(1, ...(Array.from({ length: s.to - s.from + 1 }, (_, i) => app.J.bars[s.from + i]?.both || 0.5))));
-  practice({ ubar: u.startU, bar: s.from }, { ...u, hands: 'both', pct, plan: { step: { ...st, id: st.id + ':' + s.id, title: `Bars ${s.from}–${s.to}` }, chunks: [[u.startU, u.endU]] } });
-}
 async function startStep(st) {
   const a = st.action;
   stopPlayback();
+  if (app.act) endAct(false);
   if (a.kind === 'practice') {
     const u = ubarsFor(a.from, a.to);
     const chunks = [];
@@ -1171,11 +1168,13 @@ async function startStep(st) {
     if (app.liveOK === false) { $('#file').click(); return; }
     startLive(); return;
   }
-  if (a.kind === 'listen') {
-    const s = app.piece.sections[0], u = ubarsFor(s.from, s.to);
-    playPhrase(u.startU, 'correct', { startU: u.startU, endU: u.endU, spw: goalSpw() });
-    return;
-  }
+  if (live?.on && ['quiz', 'tryout', 'memory', 'selfcheck'].includes(a.kind)) await stopLive('user');
+  if (prac && ['quiz', 'tryout', 'memory', 'selfcheck'].includes(a.kind)) await stopPractice(true);
+  if (a.kind === 'quiz') { startQuiz(st); return; }
+  if (a.kind === 'tryout') { startTryout(st); return; }
+  if (a.kind === 'memory') { startMemory(st); return; }
+  if (a.kind === 'selfcheck') { startSelfcheck(st); return; }
+  if (a.kind === 'alternate') { startAlternate(st); return; }
   if (a.kind === 'sections') {
     let i = 0;
     const next = () => { if (i >= app.piece.sections.length) { app.under.querySelectorAll('.barhi').forEach((r) => r.remove()); return; } const s = app.piece.sections[i++]; showRange(s.from, s.to); setPlayUI(`${s.name}: bars ${s.from}–${s.to}`); setTimeout(next, 2600); };
@@ -1249,6 +1248,205 @@ function greet() {
     speak(txt);
   };
   m.appendChild(actionsRow([{ label: "It's new to me", primary: true, fn: pick('new', "It's new to me.") }, { label: "I've worked on parts", fn: pick('some', "I've worked on parts of it.") }, { label: 'I can play it through', fn: pick('comfortable', 'I can play it through.') }]));
+}
+
+// ---------- activities: steps the student does and the app checks ----------
+// app.act is the activity in progress: { kind, step, onBar(bar), onTake(take) -> true to hold the usual report, render(box) }
+function endAct(done) {
+  const a = app.act; app.act = null;
+  $('#score').classList.remove('hidescore');
+  app.under.querySelectorAll('.selfmark').forEach((r) => r.remove());
+  if (a?.kind === 'selfcheck') app.performing = false;
+  if (done && a?.step) { app.J.done[a.step.id] = Date.now(); delete app.J.skipped[a.step.id]; saveJ(); afterPlanChange(); }
+  else renderPlan();
+}
+function actPanel(box) {
+  const a = app.act;
+  const head = el('div', 'phead'); head.appendChild(el('span', 'pk', a.title)); box.appendChild(head);
+  a.render(box);
+  const stop = el('button', 'btn', 'Stop this activity'); stop.type = 'button'; stop.onclick = () => endAct(false);
+  const row = el('div', 'actions'); row.appendChild(stop); box.appendChild(row);
+}
+function markBar(bar, cls) {
+  const B = app.bars[bar]; if (!B) return;
+  svgEl('rect', { x: B.x0 - 2.2, y: B.sy0, width: B.x1 - B.x0 + 5, height: B.sy1 - B.sy0, rx: 1, class: cls, 'data-bar': bar }, app.under);
+}
+function recordingLinks(box) {
+  const R = app.piece.recordings || [];
+  if (!R.length) return;
+  const wrap = el('div', 'recs');
+  R.forEach((r, i) => {
+    const d = el('div', 'rec');
+    d.appendChild(el('b', '', (i === 0 ? 'Start with: ' : 'Then compare: ') + (r.label || r.who)));
+    if (r.why) d.appendChild(el('div', 'muted', r.why));
+    const L = el('div', 'links');
+    for (const [name, url] of [['YouTube', 'https://www.youtube.com/results?search_query='], ['Spotify', 'https://open.spotify.com/search/'], ['Apple Music', 'https://music.apple.com/us/search?term=']]) {
+      const a = el('a', '', name); a.href = url + encodeURIComponent(r.q); a.target = '_blank'; a.rel = 'noopener'; L.appendChild(a);
+    }
+    d.appendChild(L); wrap.appendChild(d);
+  });
+  box.appendChild(wrap);
+}
+
+// tap-the-bar questions: about what you heard, the sections, or the markings
+function quizFor(st) {
+  const P = app.piece;
+  if (st.action.quiz === 'map') return P.sections.slice(1).map((s) => ({ q: `Where does "${s.name}" start? Tap the first bar.`, hint: s.look || s.about, bars: [s.from - 1, s.from, s.from + 1], answer: s.from, explain: `Bar ${s.from}. ${s.about || ''}` }));
+  return P[st.action.quiz] || [];
+}
+function startQuiz(st) {
+  const qs = quizFor(st);
+  const A = app.act = { kind: 'quiz', step: st, title: st.action.quiz === 'map' ? 'Find the sections' : st.action.quiz === 'shapeQuiz' ? 'Shaping check' : 'Listening check', qs, i: 0, tries: 0, right: 0, fb: null, revealed: false };
+  const ask = () => { app.under.querySelectorAll('.barhi,.quizok,.quizno').forEach((r) => r.remove()); A.tries = 0; A.fb = null; A.revealed = false; renderPlan(); speak(A.qs[A.i].q); };
+  const next = () => { A.i++; if (A.i < A.qs.length) ask(); else finish(); };
+  const finish = () => {
+    app.J.quiz = app.J.quiz || {}; app.J.quiz[st.id] = { right: A.right, total: A.qs.length, at: Date.now() };
+    const msg = `${A.title}: ${A.right} of ${A.qs.length} found on the first or second try.` + (A.right === A.qs.length ? ' You know your way around the score.' : ' Go back to the ones you missed when you listen next.');
+    coach(msg, { quiet: true }); speak(msg); endAct(true);
+  };
+  A.onBar = (bar) => {
+    const Q = A.qs[A.i]; if (A.revealed) return;
+    if (Q.bars.includes(bar)) {
+      if (A.tries < 2) A.right++;
+      markBar(Q.answer, 'quizok'); ensureVisible(Q.answer);
+      A.fb = { ok: true, text: `Yes. ${Q.explain}` }; A.revealed = true; renderPlan();
+      const idx = A.i;
+      speak('Yes. ' + Q.explain).then(() => setTimeout(() => { if (app.act === A && A.i === idx) next(); }, voiceOn() ? 800 : 2500));
+    } else {
+      A.tries++;
+      markBar(bar, 'quizno');
+      if (A.tries >= 2) { markBar(Q.answer, 'quizok'); ensureVisible(Q.answer); A.revealed = true; A.fb = { ok: false, text: `It's bar ${Q.answer}. ${Q.explain}` }; speak(`It's bar ${Q.answer}. ${Q.explain}`); }
+      else A.fb = { ok: false, text: `Not bar ${bar}. ` + (Q.hint ? `Look for this: ${Q.hint}` : bar < Q.answer ? 'Later in the piece.' : 'Earlier in the piece.') };
+      renderPlan();
+    }
+  };
+  A.render = (box) => {
+    const Q = A.qs[A.i];
+    if (st.action.recordings && A.i === 0 && !A.fb) recordingLinks(box);
+    box.appendChild(el('div', 'muted', `Question ${A.i + 1} of ${A.qs.length} · tap a bar in the score`));
+    box.appendChild(el('div', 'pt', Q.q));
+    if (A.fb) box.appendChild(el('p', A.fb.ok ? 'fb ok' : 'fb no', A.fb.text));
+    const B = [];
+    if (A.revealed) B.push({ label: A.i + 1 < A.qs.length ? 'Next question' : 'Finish', primary: true, fn: next });
+    else B.push({ label: 'Show me', fn: () => { A.tries = 2; markBar(Q.answer, 'quizok'); ensureVisible(Q.answer); A.revealed = true; A.fb = { ok: false, text: `It's bar ${Q.answer}. ${Q.explain}` }; renderPlan(); } });
+    box.appendChild(actionsRow(B));
+  };
+  app.planCollapsed = false;
+  ask();
+}
+
+// try each hard passage once, slowly, and rank them
+function startTryout(st) {
+  const secs = st.action.secs.map((id) => app.piece.sections.find((s) => s.id === id));
+  const A = app.act = { kind: 'tryout', step: st, title: 'Try the hard passages', i: 0, res: [] };
+  const cur = () => { const s = secs[A.i]; return { s, from: s.from, to: Math.min(s.to, s.from + 3) }; };
+  A.render = (box) => {
+    const c = cur();
+    box.appendChild(el('div', 'muted', `Passage ${A.i + 1} of ${secs.length}`));
+    box.appendChild(el('div', 'pt', `Bars ${c.from}–${c.to}: sight-read once, slowly, both hands`));
+    box.appendChild(el('p', 'ph', `Don't stop to fix anything. Stop playing after bar ${c.to}; I'll check it when you stop.`));
+    if (A.last) box.appendChild(el('p', 'fb', A.last));
+    box.appendChild(actionsRow([{ label: 'Start', primary: true, fn: async () => { setStart(c.from); await speak(`Bars ${c.from} to ${c.to}. Go when you're ready.`); startLive(); } }]));
+  };
+  A.onTake = (take) => {
+    const c = cur();
+    const st2 = Object.values(take.barStats || {}).filter((o) => o.bar >= c.from && o.bar <= c.to);
+    const exp = st2.reduce((a, o) => a + o.exp[0] + o.exp[1], 0), hit = st2.reduce((a, o) => a + o.hit[0] + o.hit[1], 0);
+    if (!exp || new Set(st2.map((o) => o.bar)).size < 2) { A.last = `I didn't hear bars ${c.from}–${c.to}. Try again, starting at bar ${c.from}.`; renderPlan(); return false; }
+    const hes = take.mistakes.filter((m) => m.conf >= 0.6 && m.bar >= c.from && m.bar <= c.to && ['hesitation', 'stop_and_go', 'breakdown', 'restart'].includes(m.type)).length;
+    const r = { id: c.s.id, name: c.s.name, from: c.from, to: c.to, acc: hit / exp, hes };
+    A.res.push(r); app.J.tryout = app.J.tryout || {}; app.J.tryout[c.s.id] = { acc: r.acc, hes, at: Date.now() }; saveJ();
+    A.last = `Bars ${c.from}–${c.to}: about ${Math.round(r.acc * 100)}% of the notes right, ${hes ? hes + ' stop' + (hes > 1 ? 's' : '') : 'no stops'}.`;
+    A.i++;
+    if (A.i >= secs.length) {
+      const worst = [...A.res].sort((a, b) => (a.acc - a.hes * 0.05) - (b.acc - b.hes * 0.05))[0];
+      const msg = A.res.map((x) => `Bars ${x.from}–${x.to}: ${Math.round(x.acc * 100)}% of notes, ${x.hes} stop${x.hes === 1 ? '' : 's'}`).join('. ') + `. The one that needs the most work is ${worst.name.toLowerCase()}, bars ${worst.from}–${worst.to}. We'll start on it early.`;
+      coach(msg, { quiet: true }); speak(msg); endAct(true);
+    } else { renderPlan(); speak(A.last + ` Next: bars ${cur().from} to ${cur().to}.`); }
+    return false;
+  };
+  app.planCollapsed = false; renderPlan(); speak(`Bars ${cur().from} to ${cur().to}. Sight-read them once, slowly.`);
+}
+
+// picture it, then play from memory with the score hidden
+function startMemory(st) {
+  const { from, to } = st.action; const sec = app.piece.sections.find((s) => s.from === from);
+  const A = app.act = { kind: 'memory', step: st, title: 'From memory', phase: 'picture' };
+  A.render = (box) => {
+    if (A.phase === 'picture') {
+      box.appendChild(el('div', 'pt', `Picture bars ${from}–${to}`));
+      box.appendChild(el('p', 'ph', `Hands off the keys. Read through bars ${from}–${to} and imagine playing them: hear each note, feel each finger. Take two or three minutes. When you can run it in your head without looking, I'll hide the score and you play.`));
+      box.appendChild(actionsRow([{ label: 'Hide the score and play', primary: true, fn: async () => { A.phase = 'play'; $('#score').classList.add('hidescore'); setStart(from); renderPlan(); await speak(`Score hidden. Play bars ${from} to ${to}, slowly.`); startLive(); } }]));
+    } else {
+      box.appendChild(el('div', 'pt', `Play bars ${from}–${to} from memory`));
+      if (A.last) box.appendChild(el('p', 'fb', A.last));
+      box.appendChild(actionsRow([{ label: 'Show the score', fn: () => $('#score').classList.remove('hidescore') }, ...(A.last ? [{ label: 'Picture it again', primary: true, fn: () => { A.phase = 'picture'; A.last = null; $('#score').classList.remove('hidescore'); renderPlan(); } }] : [])]));
+    }
+  };
+  A.onTake = (take) => {
+    $('#score').classList.remove('hidescore');
+    const st2 = Object.values(take.barStats || {}).filter((o) => o.bar >= from && o.bar <= to);
+    const exp = st2.reduce((a, o) => a + o.exp[0] + o.exp[1], 0), hit = st2.reduce((a, o) => a + o.hit[0] + o.hit[1], 0);
+    const covered = new Set(st2.map((o) => o.bar)).size;
+    const acc = exp ? hit / exp : 0;
+    if (covered >= (to - from + 1) * 0.75 && acc >= 0.8) {
+      app.J.memory = app.J.memory || {}; app.J.memory[sec.id] = { acc, at: Date.now() }; saveJ();
+      const msg = `From memory: about ${Math.round(acc * 100)}% of the notes. It stuck.`; coach(msg, { quiet: true }); speak(msg); endAct(true);
+    } else {
+      A.last = covered < (to - from + 1) * 0.75 ? `You got through ${covered} of ${to - from + 1} bars before it stopped. Look at where it broke, picture that part again, and retry.` : `About ${Math.round(acc * 100)}% of the notes. Look at the red notes on the score, picture those bars again, then retry.`;
+      speak(A.last); renderPlan();
+    }
+    return false;
+  };
+  app.planCollapsed = false; renderPlan(); speak(`Picture bars ${from} to ${to} first. Hands off the keys.`);
+}
+
+// play, then say where you think it went wrong, then compare with what I heard
+function startSelfcheck(st) {
+  const A = app.act = { kind: 'selfcheck', step: st, title: 'Hear yourself', phase: 'play', taps: new Set() };
+  app.performing = true;
+  A.render = (box) => {
+    if (A.phase === 'play') {
+      box.appendChild(el('div', 'pt', 'Play the whole piece, no stopping'));
+      box.appendChild(el('p', 'ph', `I won't stop you unless you get lost, and I won't show you anything afterwards until you've said where you think it went wrong.`));
+      box.appendChild(actionsRow([{ label: 'Start playing', primary: true, fn: () => { setStart(null); startLive(); } }]));
+    } else {
+      box.appendChild(el('div', 'pt', 'Where did it go wrong?'));
+      box.appendChild(el('p', 'ph', `Tap every bar where you heard a slip, a stumble, or something you didn't like. Tap again to unmark. ${A.taps.size ? `Marked: ${[...A.taps].sort((a, b) => a - b).join(', ')}.` : ''}`));
+      box.appendChild(actionsRow([{ label: 'Compare with what I heard', primary: true, fn: compare }]));
+    }
+  };
+  A.onBar = (bar) => {
+    if (A.phase !== 'tap') return;
+    if (A.taps.has(bar)) { A.taps.delete(bar); app.under.querySelectorAll(`.selfmark[data-bar="${bar}"]`).forEach((r) => r.remove()); }
+    else { A.taps.add(bar); markBar(bar, 'selfmark'); }
+    renderPlan();
+  };
+  A.onTake = (take) => { A.take = take; A.phase = 'tap'; renderPlan(); speak('Before I show you anything: tap every bar where you think something went wrong, then press compare.'); return true; };
+  const compare = async () => {
+    const take = A.take;
+    const heard = [...new Set(take.mistakes.filter((m) => m.conf >= 0.6 && m.sev >= 0.3 && m.type !== 'self_corrected').map((m) => m.bar))].sort((a, b) => a - b);
+    const near = (b, set) => [...set].some((x) => Math.abs(x - b) <= 1);
+    const caught = heard.filter((b) => near(b, A.taps)), missed = heard.filter((b) => !near(b, A.taps)), extra = [...A.taps].filter((b) => !near(b, heard)).sort((a, b) => a - b);
+    app.J.selfcheck = { caught: caught.length, heard: heard.length, extra: extra.length, at: Date.now() }; saveJ();
+    const msg = heard.length
+      ? `You caught ${caught.length} of the ${heard.length} places where I heard a problem.` + (missed.length ? ` You didn't notice bar${missed.length > 1 ? 's' : ''} ${missed.join(', ')}: listen for those next time.` : ' You heard every one.') + (extra.length ? ` You also marked bar${extra.length > 1 ? 's' : ''} ${extra.join(', ')}, where I didn't hear a clear mistake: maybe something you didn't like the sound of. Trust your ear there.` : '')
+      : `I didn't hear any clear mistakes.` + (extra.length ? ` You marked bar${extra.length > 1 ? 's' : ''} ${extra.join(', ')}: if something there didn't sound how you want, that's worth working on.` : '');
+    const tk = A.take;
+    endAct(true);
+    markTake(tk);
+    coach(msg, { quiet: true }); speak(msg);
+    await reportTake(tk, { live: true });
+  };
+  app.planCollapsed = false; renderPlan(); speak('Play the whole piece. I will only stop you if you get lost.');
+}
+
+// two sections, back and forth, three clean each time
+function startAlternate(st) {
+  const [a, b] = st.action.secs.map((id) => app.piece.sections.find((s) => s.id === id));
+  const ua = ubarsFor(a.from, a.to), ub = ubarsFor(b.from, b.to);
+  const pct = (s) => Math.max(0.5, Math.min(1, ...Array.from({ length: s.to - s.from + 1 }, (_, i) => app.J.bars[s.from + i]?.both || 0.5)));
+  practice({ ubar: ua.startU, bar: a.from }, { ...ua, hands: 'both', pct: Math.min(pct(a), pct(b)), plan: { step: st, chunks: [[ua.startU, ua.endU], [ub.startU, ub.endU], [ua.startU, ua.endU], [ub.startU, ub.endU]], alternate: true } });
 }
 
 // ---------- settings ----------
@@ -1456,6 +1654,7 @@ async function boot() {
   if ((store.get('ver', '0') || '0') < '0.8') { app.settings.level = 'auto'; saveSettings(); }
   store.set('ver', VERSION);
   const want = new URLSearchParams(location.search).get('piece');
+  if (new URLSearchParams(location.search).has('debug')) window.__app = app; // for the browser tests
   app.pieces = await fetch('pieces/index.json').then((r) => r.json()).catch(() => [{ id: 'fur-elise', title: 'Für Elise' }]);
   app.pieceId = app.pieces.some((p) => p.id === want) ? want : app.pieces.some((p) => p.id === store.get('piece')) ? store.get('piece') : app.pieces[0].id;
   store.set('piece', app.pieceId);
@@ -1508,8 +1707,10 @@ async function boot() {
     const g = e.target.closest('.nh');
     const ev = g && app.S.ev.find((x) => 'n' + x.k === g.id);
     const m = ev && app.take?.mistakes.find((x) => x.keys.includes(ev.k) && x.conf >= 0.6);
+    const bar0 = ev ? ev.bar : barAt(e);
+    if (app.act?.onBar) { if (bar0) app.act.onBar(bar0); return; }
     if (m) { markTake(app.take, m); return; }
-    const bar = ev ? ev.bar : barAt(e);
+    const bar = bar0;
     if (bar) { showBar(bar, false); offerStart(bar); }
   });
   if (!app.liveOK) coach(`I can't use the microphone here, so record yourself playing with your phone's camera or voice recorder and send me the file. I'll follow along in the score and tell you what went wrong and why.`, { quiet: true, actions: [{ label: 'Record or upload', primary: true, fn: () => $('#file').click() }] });

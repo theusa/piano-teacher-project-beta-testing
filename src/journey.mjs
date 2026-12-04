@@ -31,7 +31,7 @@ export const POLICY = {
   polished: { level: 'flow' },
 };
 
-export function newJourney() { return { declared: null, bars: {}, secTakes: {}, done: {}, skipped: {}, goalBpm: null, days: [], startedAt: Date.now() }; }
+export function newJourney() { return { declared: null, bars: {}, secTakes: {}, done: {}, skipped: {}, goalBpm: null, days: [], startedAt: Date.now(), quiz: {}, tryout: {}, memory: {} }; }
 
 const sectionOf = (meta, bar) => meta.sections.find((s) => bar >= s.from && bar <= s.to);
 const barsOf = (s) => Array.from({ length: s.to - s.from + 1 }, (_, i) => s.from + i);
@@ -134,25 +134,25 @@ export function buildPlan(meta, J, ctx = {}) {
     how: `Play from the beginning, or from wherever you're comfortable, at whatever tempo works. Don't stop to fix things. I'll listen and work out where each section stands, then pick up the plan from there.`,
     why: 'A teacher hears you play before deciding what to work on.', ev: TEACHER('How lessons usually start with a student who already knows some of a piece.'),
     action: { kind: 'play', from: 1 }, auto: anyTake });
-  add({ id: 'listen', phase: 'start', title: 'Listen to the whole piece, following the score',
-    how: (meta.recordings?.length ? `Listen to two or three pianists play it (links below), with the score open on the left. ` : `Listen to a good recording or two, with the score open on the left. `) +
-      `Follow along bar by bar. Notice where the music breathes, where it grows and fades, and how each pianist shapes the melody. You can also hear me play any section slowly.`,
-    why: 'It is much easier to learn a passage when you already know how it should sound.', ev: TEACHER('Standard teacher advice before learning a new piece.'),
-    action: { kind: 'listen' }, manual: true });
+  add({ id: 'listen', phase: 'start', title: 'Listen to a great recording, following the score',
+    how: (meta.recordings?.length ? `Listen to ${meta.recordings[0].who}'s recording (links below) with the score open on the left, following bar by bar. ` : `Listen to a professional recording with the score open on the left, following bar by bar. `) +
+      (meta.listenQuiz?.length ? `Then take the listening check: I'll ask ${meta.listenQuiz.length} questions about what you heard, and you answer by tapping the bar in the score.` : ''),
+    why: 'It is much easier to learn a passage when you already know how it should sound, and following the score while you listen teaches you to find your place in it.', ev: TEACHER('Standard teacher advice before learning a new piece.'),
+    action: { kind: meta.listenQuiz?.length ? 'quiz' : 'listen', quiz: 'listenQuiz', recordings: true }, manual: !meta.listenQuiz?.length });
   if (!comfy || !anyTake) {
-    add({ id: 'map', phase: 'start', title: 'Map the piece before you play a note',
-      how: `The piece falls into ${meta.sections.length} sections: ` + meta.sections.map((s) => `${s.name} (${rng(s)})`).join('; ') + `. Mark them in your own copy, and mark where each phrase ends. I'll show each one on the score.`,
+    add({ id: 'map', phase: 'start', title: 'Map the piece: find where each section starts',
+      how: `The piece falls into ${meta.sections.length} sections. I'll name each one and you find where it starts by tapping the bar in the score. Look for changes in the markings, the texture and the melody. Mark them in your own copy as you go.`,
       why: 'Knowing the structure gives you places to start from and makes the piece easier to memorize.', ev: TEACHER('Common teacher practice.'),
-      action: { kind: 'sections' }, manual: true });
+      action: { kind: 'quiz', quiz: 'map' } });
     const hard = meta.sections.filter((s) => s.hard);
-    if (hard.length) add({ id: 'hard', phase: 'start', title: 'Find the hard places now',
-      how: `The hardest passages: ${hard.map((s) => `${Rng(s)} (${s.name.toLowerCase()})`).join(', ')}. Look through them now. We'll start on them early in the plan instead of leaving them for last, because they need the most days.`,
+    if (hard.length) add({ id: 'hard', phase: 'start', title: 'Try the hard passages once, to see where you stand',
+      how: `Sight-read the opening bars of each hard passage once, slowly, with both hands: ${hard.map((s) => `${Rng(s)} (${s.name.toLowerCase()})`).join(', ')}. Don't practice them yet. I'll listen and tell you which one needs the most work. We'll start on them early instead of leaving them for last.`,
       why: 'Hard passages need more days of practice than easy ones; starting them last means they are never as secure.', ev: TEACHER('Common teacher practice.'),
-      action: { kind: 'show', bars: [hard[0].from, hard[hard.length - 1].to] }, manual: true });
-    add({ id: 'fingering', phase: 'start', title: 'Pencil in fingerings before you play',
-      how: `Work out a fingering for ${rng(order[0])} and write it in, especially where the hand changes position.` + (meta.voices ? ' In this étude the right-hand melody mostly goes to fingers 4 and 5, with the inner notes under it.' : '') + ` I can't see your hands, so check this one yourself.`,
+      action: { kind: 'tryout', secs: hard.map((s) => s.id) }, auto: hard.every((s) => J.tryout?.[s.id]) });
+    add({ id: 'fingering', phase: 'start', title: 'Choose a fingering, write it in, and test it',
+      how: `Work out a fingering for bars ${order[0].from}–${Math.min(order[0].to, order[0].from + 3)} and pencil it in, especially where the hand changes position.` + (meta.voices ? ' In this étude the right-hand melody mostly goes to fingers 4 and 5, with the inner notes under it.' : '') + ` Then play those bars with the right hand, slowly, using exactly that fingering, three times clean. I can hear the notes but not your fingers, so the fingering itself is on you: if a spot keeps breaking, change the fingering there before you go on.`,
       why: 'Changing a fingering after it is learned means learning the passage twice.', ev: TEACHER('Common teacher practice.'),
-      action: { kind: 'none' }, manual: true });
+      action: { kind: 'practice', from: order[0].from, to: Math.min(order[0].to, order[0].from + 3), hands: 'R', pct: 0.4 } });
   }
 
   // ---- section by section
@@ -180,11 +180,11 @@ export function buildPlan(meta, J, ctx = {}) {
       auto: st.m.ht >= 0.75 || atLeast(s.id, 'together') });
     if (firstHT) {
       firstHT = false;
-      add({ id: 'mental', phase: 'learn', sec: s.id, title: `Away from the piano: play ${rng(s)} in your head`,
-        how: `Look at the score and imagine playing it: hear the notes, feel which fingers go down, without touching the keys. A few minutes on the bus or before sleep counts.`,
-        why: 'It adds practice without the piano, though it does not replace playing.',
+      add({ id: 'mental', phase: 'learn', sec: s.id, title: `Play ${rng(s)} in your head, then from memory`,
+        how: `Away from the keys, look at the score and imagine playing it: hear the notes, feel which fingers go down. A few minutes is enough. Then I'll hide the score and you play ${rng(s)} from memory, slowly. I'll tell you how much of it you got.`,
+        why: 'It adds practice without the piano, though it does not replace playing. Playing it from memory afterwards shows what stuck.',
         ev: STUDY('Bernardi et al. (2013), Frontiers in Human Neuroscience', 'In expert pianists, mental practice improved performance of challenging passages, but less than physical practice did.', 'https://doi.org/10.3389/fnhum.2013.00451'),
-        action: { kind: 'none' }, manual: true });
+        action: { kind: 'memory', from: s.from, to: s.to }, auto: !!J.memory?.[s.id] });
     }
     add({ id: 'FLOW:' + s.id, phase: 'learn', sec: s.id, title: `${Rng(s)}: play it through without stopping`,
       how: `Play ${rng(s)} at a slow, steady tempo and keep going through any mistake. I'll only stop you if you get lost or play a note you've learned wrong. Afterwards we'll fix the spots that broke.`,
@@ -192,18 +192,18 @@ export function buildPlan(meta, J, ctx = {}) {
       action: { kind: 'play', from: s.from, to: s.to },
       auto: atLeast(s.id, 'tempo') });
     if (atLeast(s.id, 'together')) learned++;
-    if (k === 0) add({ id: 'rest1', phase: 'learn', title: 'Stop for today once this section is in your hands',
-      how: `When ${rng(s)} goes cleanly hands together, stop for the day and come back tomorrow. Short sessions on several days work better than one long one. Start tomorrow by playing it once before you look at anything new.`,
-      why: 'Skills settle between sessions.', ev: TEACHER('Common teacher advice.'),
-      action: { kind: 'none' }, manual: true, auto: J.days.length >= 2 });
+    if (k === 0) add({ id: 'rest1', phase: 'learn', title: `Tomorrow: play ${rng(s)} once, cold`,
+      how: `When ${rng(s)} go cleanly hands together, stop for the day. Tomorrow, before anything else, play it once without warming up. I'll check how much held overnight. Short sessions on several days work better than one long one.`,
+      why: 'Skills settle between sessions, and the first try of the day shows what has really been learned.', ev: TEACHER('Common teacher advice.'),
+      action: { kind: 'play', from: s.from, to: s.to }, auto: (J.secTakes[s.id] || []).some((t) => J.days.length >= 2 && dayOf(t.at) !== J.days[0] && t.acc >= 0.85) });
     if (k >= 1 && !interleaveAdded) {
       interleaveAdded = true;
       const a = order[k - 1];
       add({ id: 'interleave', phase: 'learn', title: `Mix it up: switch between ${rng(a)} and ${rng(s)}`,
-        how: `Instead of practicing one section until you're tired of it, switch every few minutes: ${rng(a)}, then ${rng(s)}, then back. Keep doing this whenever you have two or more sections on the go.`,
+        how: `Instead of practicing one section until you're tired of it, switch: ${rng(a)} until it's clean three times, then ${rng(s)}, then back to each once more. I'll tell you when to switch. Keep doing this whenever you have two or more sections on the go.`,
         why: 'Switching between passages feels harder in the moment but tends to stick better.',
         ev: STUDY('Carter & Grahn (2016), Frontiers in Psychology', 'Ten advanced clarinetists practiced some pieces in blocks and others interleaved (switching every 3 minutes). Where expert ratings differed, the interleaved pieces were rated higher, though results varied between raters. A small study.', 'https://doi.org/10.3389/fpsyg.2016.01251'),
-        action: { kind: 'alternate', secs: [a.id, s.id] }, manual: true });
+        action: { kind: 'alternate', secs: [a.id, s.id] } });
     }
     for (const a of order.slice(0, k)) {
       if (a.to + 1 === s.from || s.to + 1 === a.from) {
@@ -249,13 +249,13 @@ export function buildPlan(meta, J, ctx = {}) {
     why: 'The melody is what the listener follows; the inner notes are the background.', ev: TEACHER('Common teacher practice for this étude.'),
     action: { kind: 'practice', from: order[0].from, to: order[0].to, hands: 'R', pct: 0.8 }, manual: true });
   add({ id: 'listen2', phase: 'music', title: 'Listen again, this time to the shaping',
-    how: 'Go back to the recordings. Listen only for timing and shape: where they slow down and speed up (the stretto and ritenuto markings), how long they wait before a new phrase, how the climax is built. Choose what you want to do.',
+    how: 'Go back to the recordings and listen only for timing and shape: where the pianist pushes forward and holds back, how long they wait before a new phrase, how the climax is built.' + (meta.shapeQuiz?.length ? ` Then a check: I'll ask where the score tells you to push on or hold back, and you tap the bar.` : ' Then decide what you want to do in those places.'),
     why: 'Now that you know the notes, you hear things you missed the first time.', ev: TEACHER('Common teacher practice.'),
-    action: { kind: 'listen' }, manual: true });
-  add({ id: 'record', phase: 'music', title: 'Record yourself and listen back as a listener',
-    how: 'Play the whole piece. Afterwards, tap "You vs. score" on any phrase, or record with your phone and listen without the score. Ask: does it sound like the recordings you like? What would you change?',
-    why: 'You hear far more from outside than while playing.', ev: TEACHER('Common teacher practice.'),
-    action: { kind: 'play', from: 1 }, manual: true });
+    action: { kind: meta.shapeQuiz?.length ? 'quiz' : 'listen', quiz: 'shapeQuiz', recordings: true }, manual: !meta.shapeQuiz?.length });
+  add({ id: 'record', phase: 'music', title: 'Hear yourself as a listener: where did it go wrong?',
+    how: 'Play the whole piece. Afterwards, before I show you anything, tap every bar where you think something went wrong (a slip, a stumble, a balance or dynamic you didn\'t like), then press Compare. I\'ll show you what you caught and what you missed.',
+    why: 'You can only fix what you can hear yourself. Players often miss their own slips while playing.', ev: TEACHER('Common teacher practice.'),
+    action: { kind: 'selfcheck', from: 1 }, auto: !!J.selfcheck });
 
   // ---- performing
   add({ id: 'runs', phase: 'perform', title: 'Three run-throughs, on three different days',
