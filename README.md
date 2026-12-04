@@ -6,6 +6,26 @@ core cause (a struck-twice note is a repeat, the same wrong note every time a fi
 learned wrong, a run of notes off by the same interval is a hand out of position, and so on).
 Students can chat with Claude about their playing and have phrases looped slower or played correctly.
 
+## Lessons (v0.9)
+
+Tap **Lesson** and the app runs a lesson the way a teacher would. You talk to the teacher out loud (mic
+button: it listens between turns and pauses while the teacher talks or the piano is being heard) or type.
+
+- **Opening:** the teacher asks where you are with the piece, your level, what you're aiming for (a
+  recital, an exam, just learning it) and how long you have today, and remembers it for next time.
+  Returning students get asked about their homework.
+- **Hearing you play:** the teacher picks the stop rule for the purpose: no stopping for a performance
+  run, big mistakes only for a working run, only breakdowns for a secure piece.
+- **Teaching:** the teacher sets a short agenda, demonstrates, and runs drills the app listens to
+  (hands separately, slow with a click, four bars at a time, backward chaining, stepping the tempo up),
+  or gives exercises the app can't check (rhythm variations, blocking, mental practice) with a Done button.
+- **Homework:** repetition that only needs time goes into homework instead of lesson time. Homework and
+  the teacher's notes are saved on this device and read at the start of the next lesson.
+
+Claude runs the lesson through tools in `src/main.mjs` (`lessonTools`): each activity starts, the
+teacher waits, and the app reports the result back as an `[App: ...]` message. `test/ui_lesson.py`
+runs a whole lesson in Chrome against a scripted stand-in for the API.
+
 Live site: GitHub Pages serves the `docs/` folder.
 
 ## Run it on your own computer
@@ -24,7 +44,7 @@ Microphones work on `localhost` and on any `https://` site. They do not work ins
 - `src/engine.mjs`: aligns notes to the score (Viterbi over score positions with skips, insertions,
   jumps and tempo tracking), classifies mistakes by core cause, scores severity and confidence, and
   decides live stops (`pickLiveStop`: confirmed by a later note and by two consecutive analyses).
-- `src/main.mjs`: UI, chat (Claude via the artifact runtime, or the Anthropic API with the owner's key
+- `src/main.mjs`: UI, lessons, chat (Claude via the artifact runtime, or the Anthropic API with the owner's key
   stored in the browser), phrase loops, settings, developer view.
 - `public/`: page, score (`score.svg`, `score.json`) and the Basic Pitch model weights (`model.js`).
 - `score-source/`: how the score data was made from the Mutopia Project's public-domain LilyPond

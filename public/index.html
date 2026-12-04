@@ -202,6 +202,23 @@ body.dev #dev{display:flex}
   .ib .lbl{display:none}
 }
 @media (prefers-reduced-motion:reduce){#score{scroll-behavior:auto}.status::before,body[data-mode=live] #listen::before{animation:none}}
+
+#lesson{margin:10px 14px 0;border:1px solid var(--line);border-radius:12px;padding:8px 12px;display:flex;flex-direction:column;gap:4px;background:var(--panel)}
+#lesson .lrow{display:flex;align-items:center;gap:8px}
+#lesson .lrow .sp{flex:1}
+#lesson .lmeta{color:var(--mute);font-size:14px}
+#lesson .lnow{font-size:14px;color:var(--mute)}
+#lesson .agenda{margin:2px 0 2px;padding-left:20px;font-size:14px}
+#lesson .agenda li{margin:1px 0;color:var(--mute)}
+#lesson .agenda li.cur{color:var(--ink);font-weight:600}
+#lesson .agenda li.done{text-decoration:line-through}
+#lesson .hwbox summary{cursor:pointer;font-weight:600;font-size:15px}
+.hw{border-top:1px solid var(--line);padding:6px 0 2px}
+.hw p{margin:2px 0 4px;font-size:15px}
+.lessoncard .bubble{background:transparent;border:1px solid var(--line);white-space:normal;padding:12px 14px}
+.lessoncard p{margin:6px 0 0}
+body.inlesson #plan{display:none}
+.lessonbtn[aria-pressed=true]{background:var(--ink);color:var(--panel);border-color:var(--ink)}
 </style>
 </head>
 <body data-mode="idle">
@@ -209,6 +226,7 @@ body.dev #dev{display:flex}
   <div><h1 id="pieceTitle">Piano coach</h1></div>
   <span class="by" id="pieceBy"></span>
   <span class="sp"></span>
+  <button class="ib lessonbtn" id="lessonBtn" type="button" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c1.2-3.6 3.8-5.5 7-5.5s5.8 1.9 7 5.5"/></svg><span class="lbl">Lesson</span></button>
   <button class="ib" id="planBtn" type="button" aria-label="Your plan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4 6l1 1 2-2M4 12l1 1 2-2"/><circle cx="5" cy="18" r="1"/></svg><span class="lbl">Plan</span></button>
   <button class="ib" id="pieces" type="button" aria-label="Pieces"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5"/></svg><span class="lbl">Pieces</span></button>
   <button class="ib" id="gear" type="button" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg><span class="lbl">Settings</span></button>
@@ -221,6 +239,7 @@ body.dev #dev{display:flex}
     <div class="legend"><span><i style="background:var(--red)"></i>Mistake</span><span><i style="background:#e08a1e"></i>Missed</span><span><i style="background:#1f56c4"></i>Fixed / playing</span></div>
   </section>
   <aside aria-label="Coach">
+    <div id="lesson" hidden aria-label="Lesson"></div>
     <div id="plan" hidden aria-label="Your plan"></div>
     <div id="log" aria-live="polite"></div>
     <div id="practice" hidden>
@@ -238,7 +257,7 @@ body.dev #dev{display:flex}
     <div class="composer">
       <button id="listen" type="button">Listen</button>
       <form id="form" autocomplete="off">
-        <input id="input" placeholder="Ask your coach…" aria-label="Message your coach" enterkeyhint="send">
+        <input id="input" placeholder="Ask your coach…" aria-label="Message your teacher" enterkeyhint="send">
         <button class="round" id="dictate" type="button" hidden aria-pressed="false" aria-label="Speak"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
         <button class="round" type="submit" aria-label="Send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
       </form>

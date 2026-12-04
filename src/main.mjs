@@ -10,14 +10,14 @@ import { newJourney, recordTake, recordPractice, buildPlan, currentStep, allStat
 
 const $ = (s, r = document) => r.querySelector(s);
 const SR = 22050;
-const VERSION = '0.8.1';
+const VERSION = '0.9.0';
 const cents = () => app.settings.tune?.cents || 0; // this piano vs concert pitch (negative = flat)
 const app = { S: null, take: null, takes: [], settings: null, chat: [], busy: false, sample: null, tts: null, dict: null, piece: null, J: null };
 
 // ---------- persistence (this device only) ----------
 // Settings and calibration belong to this device and piano; takes, markings and the plan belong to a piece.
 // (Für Elise keeps the keys it had before there were other pieces.)
-const GLOBAL = new Set(['settings', 'dev', 'ver', 'piece']);
+const GLOBAL = new Set(['settings', 'dev', 'ver', 'piece', 'student']);
 const keyOf = (k) => (GLOBAL.has(k) || !app.pieceId || app.pieceId === 'fur-elise' ? 'fe.' + k : `p.${app.pieceId}.${k}`);
 const store = {
   get(k, d) { try { const v = localStorage.getItem(keyOf(k)); return v ? JSON.parse(v) : d; } catch { return d; } },
@@ -283,12 +283,16 @@ async function stopLive(reason, stopper) {
   const { audio, notes } = await L.stop();
   live = null;
   setMode('idle');
-  if (notes.length < 4) { coach("I didn't hear enough piano to follow. Put the device near the piano, then try again."); return; }
+  if (notes.length < 4) {
+    if (app.lesson) { lessonNoTake(); return; }
+    coach("I didn't hear enough piano to follow. Put the device near the piano, then try again."); return;
+  }
   measureLevels(audio, SR, notes, cents());
   const take = runAnalysis(notes, audio, 'live', L.phrase);
   app.svg.querySelectorAll('.barlive').forEach((x) => x.remove());
   take.liveStats = { ...L.stats, analyseMs: L.analyseMs, stopInfo: L.stopInfo && { type: L.stopInfo.m.type, bar: L.stopInfo.m.bar, delay: L.stopInfo.delay } };
   devTick(take);
+  if (app.lesson) { lessonTakeDone(take, { stopper, reason }); return; }
   if (reason === 'stop' && stopper) {
     const m = take.mistakes.find((x) => x.type === stopper.type && x.bar === stopper.bar) || stopper;
     if (app.act?.kind === 'selfcheck') { coach(`I stopped you at bar ${m.bar}: it sounded like you lost your place.`, { quiet: true }); app.act.onTake(take); return; }
@@ -414,7 +418,7 @@ async function playPhrase(ubar, mode = 'slow', opts = {}) {
     const len = schedule(seqCorrect, t, true);
     t += len + 0.6;
   }
-  P.timers.push(setTimeout(() => { if (!P.cancel) { setPlayUI(null); app.under.querySelectorAll('.barplay').forEach((x) => x.remove()); } }, (t - ctx.currentTime) * 1000));
+  P.timers.push(setTimeout(() => { if (!P.cancel) { setPlayUI(null); app.under.querySelectorAll('.barplay').forEach((x) => x.remove()); if (playing === P) playing = null; } }, (t - ctx.currentTime) * 1000));
   W.durationSec = t - ctx.currentTime;
   return W;
 }
@@ -485,14 +489,24 @@ async function practice(m, opts = {}) {
   if (live?.on) await stopLive('user');
   await stopPractice(true);
   stopPlayback();
-  const goal = opts.plan ? goalSpw() : app.take?.spw || app.S.score.nominalWholeSec;
+  const goal = opts.plan || opts.lesson ? goalSpw() : app.take?.spw || app.S.score.nominalWholeSec;
   const span = opts.startU ? { startU: opts.startU, endU: opts.endU } : chunkFor(m);
   const hands = opts.hands || 'both';
-  prac = { ...span, focus: m, goalSpw: goal, pct: opts.pct ?? 0.7, streak: 0, need: 3, fails: 0, hands, baseHands: hands, phase: 'chunk', metro: app.settings.metro !== false, notes: [], att: null, clicks: [], results: [], plan: opts.plan || null };
+  prac = { ...span, focus: m, goalSpw: goal, pct: opts.pct ?? 0.7, streak: 0, need: 3, fails: 0, hands, baseHands: hands, phase: 'chunk', metro: app.settings.metro !== false, notes: [], att: null, clicks: [], results: [], misses: [], plan: opts.plan || null, lesson: opts.lesson || null };
+  if (opts.need) prac.need = opts.need;
   if (prac.plan) [prac.startU, prac.endU] = prac.plan.chunks[0];
+  if (prac.lesson) [prac.startU, prac.endU] = prac.lesson.chunks[0];
   Object.assign(prac, chunkBars(prac));
   renderPractice();
   const handTxt = hands === 'R' ? 'right hand alone' : hands === 'L' ? 'left hand alone' : '';
+  if (prac.lesson) { // the teacher has already said what this is; show the card, play it once, listen
+    showRange(prac.fromBar, prac.toBar);
+    coach(`${prac.lesson.title || 'Practice'}: bars ${prac.fromBar}–${prac.toBar}${hands === 'R' ? ', right hand' : hands === 'L' ? ', left hand' : ''}, ♪ = ${eighthBpm(goal / prac.pct)}. ${prac.need} clean in a row.`, { quiet: true });
+    await playChunk(true);
+    if (!prac) return;
+    await startPracListening();
+    return;
+  }
   const intro = prac.plan
     ? `${prac.plan.step.title}. ` + (prac.plan.chunks.length > 1 ? `We'll take it a few bars at a time, starting with bars ${prac.fromBar}–${prac.toBar}. ` : '') +
       `Listen once, then play ${handTxt ? 'with your ' + handTxt + ' ' : ''}with the click at ♪ = ${eighthBpm(goal / prac.pct)}. Pause for a second between tries and I'll check each one. Three clean in a row to move on.`
@@ -587,6 +601,7 @@ function evaluateAttempt(att, reached) {
   } else {
     prac.streak = 0; prac.fails++;
     markTake({ mistakes: problems }, problems[0]);
+    prac.misses.push(reached ? (problems[0] ? `bar ${problems[0].bar} ${problems[0].label.toLowerCase()}` : tooFast ? 'faster than the click' : 'other') : `stopped at bar ${r.coverage.toBar}`);
     if (prac.fails === 2 && prac.pct > 0.5) { prac.pct = Math.max(0.5, prac.pct - 0.1); restartMetronome(); msg += ` Let's slow down to ♪ = ${eighthBpm(prac.goalSpw / prac.pct)}.`; }
     else if (prac.fails === 4 && prac.endU > prac.startU && problems[0]) { prac.shrunk = true; prac.startU = Math.max(prac.startU, problems[0].ubar - 1); prac.endU = Math.min(prac.endU, problems[0].ubar + 1); if (prac.endU - prac.startU > 1) prac.startU = problems[0].ubar; Object.assign(prac, chunkBars(prac)); msg += ` Let's make it smaller: just bars ${prac.fromBar}–${prac.toBar}.`; }
     else if (prac.fails === 6 && prac.hands === 'both') {
@@ -602,6 +617,7 @@ function levelUp() {
   if (prac.hands !== prac.baseHands) { prac.hands = prac.baseHands; pracSay(`Three clean with one hand. Now hands together, same tempo.`); return; }
   recordPractice(app.J, { fromBar: prac.fromBar, toBar: prac.toBar, hands: prac.hands, pct: Math.min(1.2, prac.pct * goalSpw() / prac.goalSpw) }); saveJ();
   if (prac.plan) { planLevelUp(); return; }
+  if (prac.lesson) { lessonLevelUp(); return; }
   if (prac.phase === 'chunk' && prac.pct < 0.999) {
     prac.pct = Math.min(1, prac.pct + 0.1); restartMetronome();
     pracSay(`Three clean in a row. Speeding up to ♪ = ${eighthBpm(prac.goalSpw / prac.pct)}.`); return;
@@ -640,6 +656,7 @@ async function stopPractice(silent) {
   stopMetronome();
   const p = prac; prac = null;
   if (p.L?.on) await p.L.stop();
+  if (p.lesson?.cb) { const cb = p.lesson.cb; p.lesson.cb = null; cb(pracResult(p, false)); }
   app.under?.querySelectorAll('.barlive').forEach((x) => x.remove());
   setMode('idle'); renderPractice();
   if (!silent && p.results.length) coach(`Practice summary: ${p.results.filter(Boolean).length} clean out of ${p.results.length} tries on bars ${p.fromBar}–${p.toBar}.`, { quiet: true });
@@ -717,6 +734,7 @@ function stillUnsure(take) { return take.mistakes.filter((m) => m.conf >= 0.45 &
 async function reportTake(take, { live }) {
   const cov = take.coverage;
   setTimeout(() => suggestTuning(take), 400);
+  if (app.lesson) { lessonTakeDone(take, { reason: live ? 'end' : 'upload' }); return; }
   if (!cov) { coach(`I couldn't match what I heard to ${app.piece.title}. Is the piano close to the microphone? Try again a little closer.`); return; }
   if (app.act?.onTake && app.act.onTake(take)) return;
   // at early stages, only what matters now; the rest is listed as saved for later
@@ -896,7 +914,7 @@ const tools = [
 // One way to ask Claude, whichever access this copy has: the artifact's built-in Claude,
 // or the Anthropic API with the owner's key (kept in this browser only).
 function aiAvailable() { return !!app.sample || !!app.settings.apiKey; }
-async function askClaude(system, messages, { tools: tl = [], onText } = {}) {
+async function askClaude(system, messages, { tools: tl = [], onText, onTool, maxTurns = 5, maxTokens = 700 } = {}) {
   if (app.sample) {
     const merged = [{ role: 'user', content: system + '\n\nConversation follows. Reply as the teacher.' }, { role: 'assistant', content: 'Understood.' }, ...messages];
     const out = [];
@@ -908,11 +926,11 @@ async function askClaude(system, messages, { tools: tl = [], onText } = {}) {
   const msgs = [];
   for (const x of messages) { const l = msgs[msgs.length - 1]; if (l && l.role === x.role && typeof l.content === 'string') l.content += '\n' + x.content; else msgs.push({ ...x }); }
   if (msgs[0]?.role !== 'user') msgs.unshift({ role: 'user', content: '(session start)' });
-  for (let turn = 0; turn < 5; turn++) {
+  for (let turn = 0; turn < maxTurns; turn++) {
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-api-key': app.settings.apiKey, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true' },
-      body: JSON.stringify({ model: app.settings.model || 'claude-sonnet-5-5', max_tokens: 700, system, messages: msgs,
+      body: JSON.stringify({ model: app.settings.model || 'claude-sonnet-5-5', max_tokens: maxTokens, system, messages: msgs,
         tools: tl.map((t) => ({ name: t.name, description: t.description, input_schema: t.inputSchema })) }),
     });
     if (!res.ok) { const e = await res.json().catch(() => ({})); throw { code: res.status === 401 ? 'bad_key' : res.status === 429 ? 'rate_limited' : 'api', message: e?.error?.message || res.statusText }; }
@@ -925,6 +943,7 @@ async function askClaude(system, messages, { tools: tl = [], onText } = {}) {
     for (const c of data.content.filter((c) => c.type === 'tool_use')) {
       const t = tl.find((t) => t.name === c.name);
       let out; try { out = t ? await t.execute(c.input) : 'unknown tool'; } catch (e) { out = 'error: ' + (e.message || e); }
+      onTool?.(c.name, c.input, out);
       results.push({ type: 'tool_result', tool_use_id: c.id, content: String(out) });
     }
     msgs.push({ role: 'user', content: results });
@@ -976,6 +995,7 @@ async function sendChat(text) {
   if (!text.trim()) return;
   addMsg('student', text);
   app.chat.push({ role: 'user', content: text });
+  if (app.lesson) { lessonPost(text); return; }
   if (!aiAvailable()) { coach(offlineReply(text)); return; }
   const m = addMsg('coach', '');
   m._bubble.classList.add('typing');
@@ -1009,7 +1029,7 @@ function offlineReply(text) {
 // ---------- speech ----------
 // Voice coach: reads out mistakes, what to practice and how each try went, so the student can keep
 // their hands on the keys. While it talks, the microphone ignores what it hears (its own voice).
-const voiceOn = () => !!(app.settings.voice || app.settings.speak);
+const voiceOn = () => !!(app.settings.voice || app.settings.speak || talk.on);
 function say(text) { speak(text); }
 function spoken(text) {
   return String(text).replace(/♪ = (\d+)/g, 'eighth note $1').replace(/♪/g, 'eighth note').replace(/([A-G])♯(\d?)/g, '$1 sharp $2').replace(/([A-G])♭(\d?)/g, '$1 flat $2')
@@ -1024,7 +1044,7 @@ function speak(text) {
   const synth = window.speechSynthesis;
   const run = () => new Promise((res) => {
     let doneOnce = false; const done = () => { if (doneOnce) return; doneOnce = true; hushMics(false); app.speaking = false; res(); };
-    app.speaking = true; hushMics(true);
+    app.speaking = true; hushMics(true); talkStop();
     if (synth && window.SpeechSynthesisUtterance) {
       const u = new SpeechSynthesisUtterance(t); u.rate = 1.03; u.lang = 'en-US';
       const v = synth.getVoices().find((v) => /en[-_]US/i.test(v.lang) && /natural|premium|enhanced|samantha|google us/i.test(v.name)) || synth.getVoices().find((v) => /^en/i.test(v.lang));
@@ -1052,6 +1072,12 @@ function autoPolicy(bar) { return app.settings.level === 'auto' && app.J ? polic
 function eff() {
   const s = { ...app.settings, policyFor: (bar) => autoPolicy(bar) };
   if (app.performing) s.policyFor = () => POLICY.polished;
+  // a lesson activity sets its own rule: none (a performance run), big, every, lost (only breakdowns), stage
+  const ls = app.lessonStops;
+  if (ls === 'none') return { ...s, level: 'none', overrides: {} };
+  if (ls === 'big') return { ...s, level: 'balanced', policyFor: () => null };
+  if (ls === 'every') return { ...s, level: 'strict', policyFor: () => null };
+  if (ls === 'lost') return { ...s, level: 'flow', policyFor: () => null };
   return s;
 }
 function plan() { return buildPlan(app.piece, app.J, planCtx()); }
@@ -1232,12 +1258,18 @@ function renderPlanDlg() {
 // first time with a piece: where are you with it?
 function greet() {
   const P = app.piece;
-  if (app.J.declared) {
-    const st = currentStep(plan());
-    coach(`Welcome back to ${P.title}.` + (st ? ` Next in your plan: ${st.title}.` : ''), { quiet: true, actions: st ? [{ label: 'Start', primary: true, fn: () => startStep(st) }, { label: 'See all steps', fn: openPlan }] : [] });
+  if (lessonsLog().length || studentProfile()) {
+    const hw = homework();
+    coach(`Welcome back to ${P.title}.` + (hw.length ? ` Your homework: ${hw.map((h) => h.title.toLowerCase()).join(', ')}.` : '') + ' Ready for a lesson?', { quiet: true, actions: [{ label: 'Start a lesson', primary: true, fn: startLesson }, ...(app.J.declared && currentStep(plan()) ? [{ label: 'Practice on my own', fn: () => startStep(currentStep(plan())) }] : [])] });
     return;
   }
-  const m = coach(`Let's learn ${P.composer.split(' ').pop()}'s ${P.title}${P.catalog ? ' (' + P.catalog + ')' : ''}. Have you played it before? I'll start where you are: if it's new, I'll take you through it step by step, from listening and reading through to performing. You can skip any step, or see them all at once.`, { quiet: true });
+  coach(`I'm your piano teacher for ${P.composer.split(' ').pop()}'s ${P.title}. Start a lesson and tell me where you are with it and what you're aiming for, out loud or by typing, and I'll take it from there: hearing you play, working on the hard spots with you, and giving you practice for the week.`, { quiet: true, actions: [{ label: 'Start a lesson', primary: true, fn: startLesson }] });
+  if (app.J.declared) {
+    const st = currentStep(plan());
+    if (st) coach(`Or carry on with your plan on your own. Next: ${st.title}.`, { quiet: true, actions: [{ label: 'Start', fn: () => startStep(st) }, { label: 'See all steps', fn: openPlan }] });
+    return;
+  }
+  const m = coach(`Or work through it on your own: have you played ${P.title} before? I'll start where you are, from listening and reading through to performing. You can skip any step, or see them all at once.`, { quiet: true });
   const pick = (d, say) => async () => {
     app.J.declared = d; saveJ(); m.querySelector('.actions')?.remove();
     addMsg('student', say);
@@ -1249,6 +1281,418 @@ function greet() {
   };
   m.appendChild(actionsRow([{ label: "It's new to me", primary: true, fn: pick('new', "It's new to me.") }, { label: "I've worked on parts", fn: pick('some', "I've worked on parts of it.") }, { label: 'I can play it through', fn: pick('comfortable', 'I can play it through.') }]));
 }
+
+// ---------- lessons: a teacher runs the session ----------
+// The student opens a lesson and talks (or types) with the teacher. Claude is the teacher: it asks what
+// they're working on, their level and goal, plans the lesson, and runs it with the app's tools: hear
+// them play (with or without stopping), guided practice and drills that the app listens to, exercises
+// the app can't check, demonstrations, homework. Activities run while the teacher waits; when one
+// finishes, the app tells the teacher what happened and the teacher decides what comes next.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const studentProfile = () => store.get('student', null);
+const lessonsLog = () => store.get('lessons', []);
+const homework = () => store.get('homework', []);
+const lastBar = () => Math.max(...app.S.ev.map((e) => e.bar));
+const clampBar = (b, d) => Math.min(lastBar(), Math.max(1, Math.round(+b || d)));
+const STOPS_TXT = { none: 'no stopping at all (a performance run)', big: 'stop only for big mistakes', every: 'stop for most mistakes', lost: 'stop only if they break down or get lost', stage: "stop for what matters at this passage's learning stage" };
+
+function startLesson() {
+  if (app.lesson) return;
+  if (!aiAvailable()) {
+    coach('Lessons need Claude to run them. Add your Anthropic API key in Settings, then start the lesson again.', { quiet: true, actions: [{ label: 'Open settings', primary: true, fn: () => $('#settings').showModal() }] });
+    return;
+  }
+  stopPlayback(); if (app.act) endAct(false);
+  app.lesson = { at: Date.now(), msgs: [], agenda: [], current: -1, activity: null, busy: false, needs: false, minutes: null };
+  document.body.classList.add('inlesson');
+  renderLesson();
+  const n = lessonsLog().length;
+  lessonPost(`[App: The student opened a lesson. ${studentProfile() ? 'You have taught them before (see their profile).' : 'This is your first lesson with them.'} ${n ? `This is lesson ${n + 1} on this piece.` : 'This is the first lesson on this piece.'} Greet them and begin.]`);
+}
+
+function lessonPost(content) {
+  const L = app.lesson; if (!L) return;
+  L.msgs.push({ role: 'user', content });
+  L.needs = true;
+  lessonPump();
+}
+async function lessonPump() {
+  const L = app.lesson;
+  if (!L || L.busy) return;
+  L.busy = true; renderLesson();
+  try {
+    while (app.lesson === L && L.needs) {
+      L.needs = false;
+      const did = [], said = [];
+      let bubble = null;
+      const onText = ({ text }) => {
+        if (!text) return;
+        if (app.sample) { bubble ||= addMsg('coach', ''); bubble._bubble.textContent = text; return; } // streaming, shown as it comes
+        addMsg('coach', text); said.push(text); speak(text);
+      };
+      const onTool = (name, input) => did.push(name + ' ' + JSON.stringify(input));
+      const out = await askClaude(lessonPrompt(), L.msgs.slice(-40), { tools: lessonTools, onText, onTool, maxTurns: 8, maxTokens: 600 });
+      if (app.sample) { if (out) { bubble ||= addMsg('coach', ''); bubble._bubble.textContent = out; said.push(out); speak(out); } else bubble?.remove(); }
+      const rec = said.join('\n') + (did.length ? `\n[Tools I used: ${did.join('; ')}]` : '');
+      L.msgs.push({ role: 'assistant', content: rec || '(no reply)' });
+      app.chat.push({ role: 'assistant', content: said.join('\n') });
+    }
+  } catch (e) {
+    aiError(e);
+    if (app.lesson === L) coach(e?.code === 'rate_limited' ? 'Give me a moment, then say something to carry on.' : `I lost the thread for a moment${e?.message ? ' (' + e.message + ')' : ''}. Say or type something to carry on.`, { quiet: true });
+  } finally {
+    L.busy = false; renderLesson();
+  }
+}
+
+function lessonPrompt() {
+  const L = app.lesson, P = app.piece, J = app.J;
+  const prof = studentProfile();
+  const past = lessonsLog().slice(-3);
+  const hw = homework();
+  const mins = Math.round((Date.now() - L.at) / 60000);
+  const stages = allStates(P, J, planCtx()).map((x) => `${x.sec.name} (bars ${x.sec.from}-${x.sec.to}): ${x.label}`).join('; ');
+  const st = J.declared ? currentStep(plan()) : null;
+  const act = L.activity ? `${L.activity.kind}: ${L.activity.label}` : 'none';
+  return `You are a piano teacher giving a one-to-one lesson. The student talks to you out loud or types; everything you write is shown in a chat and read aloud. The app you work through shows the score, listens to them play through the microphone, follows them in the score, and reports mistakes by their core cause (a struck-twice note is a repeat, the same wrong note every time a figure returns is a note learned wrong, a run of notes off by the same interval is a hand out of position).
+
+THE PIECE: ${P.composer}, ${P.title}${P.catalog ? ' (' + P.catalog + ')' : ''}${P.keyName ? ', ' + P.keyName.split(':')[0] : ''}, ${P.meter || ''}${P.tempo?.marking ? ', ' + P.tempo.marking : ''}, ${lastBar()} bars. Sections: ${P.sections.map((x) => `${x.name} bars ${x.from}-${x.to}${x.about ? ' (' + x.about + ')' : ''}`).join('; ')}. Goal tempo: eighth note = ${goalBpm()}.
+The app can only follow this piece. If they want to work on something else, say the app can't follow that piece yet and offer to work on this one.
+
+RUN THE LESSON LIKE A GOOD TEACHER:
+1. Opening. First lesson: find out, one or two questions at a time and conversationally, where they are with this piece (new, partly learned, can play it through), how long they've played and roughly what level, what they're aiming for (learning it, cleaning it up, a performance, exam or recital, and when), and how long they have today. Save it with save_student_profile as soon as you know it. A returning student: greet them, ask how the homework went, and confirm today's aim and time. Don't interrogate: if they volunteer enough, move on.
+2. Hear them before you teach, unless the piece is brand new to them: ask them to play the passage they're working on (hear_playthrough). Pick the stop rule to fit the purpose: none for a performance run or to hear the whole thing as it is; big for a working run; lost for a mostly secure piece.
+3. Plan: from what you heard and their goal, choose one to three priorities for today and set_lesson_plan. Keep the agenda short and update current as you move on.
+4. Teach each priority: say in a sentence what the problem is and why it happens, demonstrate if it helps, then give them the right drill: practice_passage (the app listens and counts clean repetitions; use hands R or L for hands-separate work, method chunks for long passages, backward for a passage that falls apart toward the end or for memorising, a slow tempo_percent while notes are insecure, speed_up_to_goal to build tempo in steps), or guided_exercise for things the app can't check (rhythm variations, blocking chords, playing in their head, saying note names, marking the score). After a drill, check it holds in context with a short hear_playthrough of the surrounding bars.
+5. Use the lesson for what needs a teacher: diagnosing, showing how, and checking that a fix works. Repetition that only needs time (dozens of slow clean reps, tempo building over days) goes in homework instead of eating the lesson. Assign homework with assign_homework before the end: specific bars, how, and minutes a day.
+6. Performance preparation: include a full run with stops none, as if on stage. Afterwards, first praise what held up and how they recovered, then work on the spots that broke.
+7. Watch the clock: they said ${L.minutes ? L.minutes + ' minutes' : 'nothing yet about time'}; ${mins} minutes have passed. Near the end, sum up in two or three sentences, assign homework, and call end_lesson.
+
+MATCH THE STAGE: while notes are being learned, stick to right notes, rhythm and fingering at a slow tempo, and leave dynamics and polish for later. Then continuity and tempo, then musical shaping.
+
+HONESTY: only mention mistakes the app reported. Findings marked unsure may be the app mishearing; if you mention one, say so. The app cannot hear pedaling or see fingering, posture or hand tension: if those come up, say so and tell them what to check themselves. Don't invent research; call teaching advice teacher practice.
+
+ACTIVITIES: hear_playthrough, practice_passage and guided_exercise start something the student does at the piano. Start one at a time. After starting one, end your turn with at most a short cue ("Go ahead when you're ready."). The result arrives later as a message beginning [App: ...]. Messages beginning [App: ...] come from the app, not the student; never quote them back. If the student talks while an activity is running, answer briefly; use stop_activity if they want to stop or change plans. demonstrate plays bars through the speaker and waits until it finishes, so you can keep going after it.
+
+HOW TO TALK: you are speaking, so write the way a teacher talks: warm, direct, one to three short sentences per message, no lists, no markdown, no emoji. Say bars as "bar 12" or "bars 12 to 16". Ask one question at a time. Use the student's words for their goal.
+
+THE STUDENT: ${prof ? JSON.stringify(prof) : 'nothing saved yet'}.
+Their goal for this piece: ${J.lessonGoal ? JSON.stringify(J.lessonGoal) : 'not saved yet'}.
+Where they said they are: ${J.declared ? ({ new: 'new to the piece', some: 'partly into the piece', comfortable: 'able to play it through' })[J.declared] : 'not asked yet'}.
+Section stages, from what the app has heard: ${stages}.
+The app's step-by-step learning plan (for reference; you don't have to follow it): ${st ? st.title + ' — ' + st.how : 'not started'}.
+Past lessons on this piece: ${past.length ? past.map((x) => `${new Date(x.at).toDateString()}: ${x.notes || x.summary}`).join(' | ') : 'none'}.
+Homework from last time: ${hw.length ? hw.map((h) => `${h.title}${h.bars ? ' (bars ' + h.bars + ')' : ''}: ${h.how}${h.minutes_per_day ? ', ' + h.minutes_per_day + ' min a day' : ''}`).join(' | ') : 'none'}.
+Today's agenda: ${L.agenda.length ? L.agenda.map((a, i) => `${i === L.current ? '>> ' : ''}${i + 1}. ${a}`).join('; ') : 'not set yet'}.
+Activity running now: ${act}.
+Latest take this lesson: ${L.lastTake ? takeBrief(L.lastTake) : 'none yet'}.`;
+}
+
+// ---- what the teacher can do ----
+function activityRunning() { return app.lesson?.activity && ['playthrough', 'practice'].includes(app.lesson.activity.kind); }
+function busyMsg() { return `Not started: an activity is still running (${app.lesson.activity.label}). Wait for its result, or call stop_activity first.`; }
+function closeGuided() { const a = app.lesson?.activity; if (a?.kind === 'guided') { a.card?.querySelector('.actions')?.remove(); app.lesson.activity = null; } }
+function rangeOf(from_bar, to_bar) {
+  const from = clampBar(from_bar, 1), to = Math.max(from, clampBar(to_bar, lastBar()));
+  return { from, to, ...ubarsFor(from, to) };
+}
+
+const lessonTools = [
+  { name: 'save_student_profile', description: 'Save what you learned about the student, so later lessons remember it. Call it as soon as you know some of it; later calls add to or update earlier ones.',
+    inputSchema: { type: 'object', properties: {
+      level: { type: 'string', description: 'their level in their own words or yours, e.g. "intermediate, about grade 5"' },
+      experience: { type: 'string', description: 'how long they have played, lessons before, etc.' },
+      where_with_piece: { type: 'string', enum: ['new', 'some', 'comfortable'], description: 'new to it, worked on parts, or can play it through' },
+      goal: { type: 'string', description: 'what they want from this piece, in their words' },
+      deadline: { type: 'string', description: 'performance, exam or recital date if any' },
+      goal_tempo_eighth_bpm: { type: 'integer', description: 'the tempo they are aiming for, eighth notes per minute, if they or you set one' },
+      minutes_today: { type: 'integer', description: 'how long they have for today\'s lesson' },
+      notes: { type: 'string', description: 'anything else worth remembering about them (how they like to work, physical issues they mentioned, etc.)' } } },
+    execute: async (x) => {
+      const L = app.lesson;
+      const prof = { ...(studentProfile() || {}) };
+      for (const k of ['level', 'experience', 'notes']) if (x[k]) prof[k] = x[k];
+      store.set('student', prof);
+      if (x.where_with_piece) app.J.declared = x.where_with_piece;
+      if (x.goal || x.deadline) app.J.lessonGoal = { ...(app.J.lessonGoal || {}), ...(x.goal ? { goal: x.goal } : {}), ...(x.deadline ? { deadline: x.deadline } : {}) };
+      if (x.goal_tempo_eighth_bpm) app.J.goalBpm = Math.max(30, Math.min(400, x.goal_tempo_eighth_bpm));
+      saveJ();
+      if (x.minutes_today && L) L.minutes = x.minutes_today;
+      renderLesson();
+      return 'Saved.';
+    } },
+  { name: 'set_lesson_plan', description: 'Set or update today\'s agenda, shown to the student beside the chat. items: the plan (short phrases, e.g. "Hear the A section", "Fix the left-hand jump in bars 12-13", "Run it as a performance"). current: index (0-based) of the item you are on now. Call again with just current when you move on.',
+    inputSchema: { type: 'object', properties: { items: { type: 'array', items: { type: 'string' } }, current: { type: 'integer' } } },
+    execute: async ({ items, current }) => { const L = app.lesson; if (items?.length) L.agenda = items.slice(0, 8); if (current != null) L.current = current; else if (items?.length && L.current < 0) L.current = 0; renderLesson(); return 'Agenda: ' + L.agenda.map((a, i) => (i === L.current ? '>> ' : '') + a).join('; '); } },
+  { name: 'hear_playthrough', description: 'Listen to the student play bars from_bar to to_bar (omit to_bar for the end of the piece). stops: none (a performance run: never interrupt), big (stop only for serious mistakes), every (stop for most mistakes), lost (only if they break down or get lost), stage (what matters at this passage\'s learning stage). The app follows them in the score, and the result (what it heard, and where it stopped them if it did) arrives as an [App: ...] message.',
+    inputSchema: { type: 'object', properties: { from_bar: { type: 'integer' }, to_bar: { type: 'integer' }, stops: { type: 'string', enum: ['none', 'big', 'every', 'lost', 'stage'] }, purpose: { type: 'string', description: 'why you want to hear it, e.g. "first hearing", "check the fix holds", "performance run"' } }, required: ['from_bar', 'stops'] },
+    execute: async ({ from_bar, to_bar, stops, purpose }) => {
+      const L = app.lesson;
+      if (activityRunning()) return busyMsg();
+      closeGuided();
+      if (app.liveOK === false) return 'The microphone is not available on this device. Ask the student to record themselves playing those bars and upload it with the upload button; the result will arrive as a message.';
+      const R = rangeOf(from_bar, to_bar);
+      const whole = R.to >= lastBar();
+      const phrase = whole ? null : { startU: R.startU, endU: R.endU, ...chunkBars(R) };
+      const label = `${stops === 'none' ? 'Performance run' : 'Playing'}: bars ${R.from}–${R.to}`;
+      const a = (L.activity = { kind: 'playthrough', label, ...R, stops, purpose });
+      renderLesson();
+      (async () => {
+        await speechChain; await sleep(250);
+        if (app.lesson?.activity !== a) return;
+        if (prac) await stopPractice(true);
+        app.lessonStops = stops;
+        setStart(R.from > 1 ? R.from : null);
+        showRange(R.from, R.to);
+        await startLive(phrase);
+        if (!live?.on && app.lesson?.activity === a) { L.activity = null; app.lessonStops = null; renderLesson(); lessonPost('[App: The microphone could not start, so nothing was heard. Suggest they allow microphone access, or record and upload instead.]'); }
+      })();
+      return `Listening for bars ${R.from} to ${R.to} (${STOPS_TXT[stops]}). End your turn now with a short cue; the result will arrive as a message.`;
+    } },
+  { name: 'practice_passage', description: 'A practice loop the app runs and listens to: it plays the passage once at the practice tempo, then clicks a metronome while the student plays it again and again, checking every try and counting clean ones in a row. Misses make it slower, then shorter, then one hand at a time; hands come back together once secure. The result arrives as an [App: ...] message.',
+    inputSchema: { type: 'object', properties: {
+      from_bar: { type: 'integer' }, to_bar: { type: 'integer' },
+      hands: { type: 'string', enum: ['both', 'R', 'L'] },
+      tempo_percent: { type: 'integer', minimum: 30, maximum: 110, description: 'starting tempo as a percent of the goal tempo (60-70 for notes still being learned)' },
+      clean_reps: { type: 'integer', minimum: 1, maximum: 6, description: 'clean tries in a row needed (default 3)' },
+      method: { type: 'string', enum: ['whole', 'chunks', 'backward'], description: 'whole: the passage as one; chunks: 4 bars at a time, then the whole; backward: the last bar, then the last two, and so on back to the start' },
+      speed_up_to_goal: { type: 'boolean', description: 'after each success, raise the click 10% until the goal tempo' },
+      focus: { type: 'string', description: 'a few words shown on the practice card, e.g. "Left-hand jump"' } },
+      required: ['from_bar', 'to_bar'] },
+    execute: async ({ from_bar, to_bar, hands = 'both', tempo_percent = 70, clean_reps = 3, method = 'whole', speed_up_to_goal = false, focus }) => {
+      const L = app.lesson;
+      if (activityRunning()) return busyMsg();
+      closeGuided();
+      if (app.liveOK === false) return 'The microphone is not available on this device, so the app cannot run a practice loop. Give the exercise as homework or a guided_exercise instead.';
+      const R = rangeOf(from_bar, to_bar);
+      let chunks = [[R.startU, R.endU]];
+      if (method === 'chunks' && R.endU - R.startU >= 4) { chunks = []; for (let x = R.startU; x <= R.endU; x += 4) chunks.push([x, Math.min(R.endU, x + 3)]); if (chunks.length > 1 && chunks[chunks.length - 1][1] - chunks[chunks.length - 1][0] < 1) { chunks.pop(); chunks[chunks.length - 1][1] = R.endU; } if (chunks.length > 1) chunks.push([R.startU, R.endU]); }
+      if (method === 'backward') { chunks = []; const n = R.endU - R.startU + 1, step = n > 8 ? 2 : 1; for (let x = R.endU; x > R.startU; x -= step) chunks.push([x, R.endU]); chunks.push([R.startU, R.endU]); }
+      const label = `${focus || 'Practice'}: bars ${R.from}–${R.to}${hands !== 'both' ? (hands === 'R' ? ', right hand' : ', left hand') : ''}`;
+      const a = (L.activity = { kind: 'practice', label, ...R, hands });
+      renderLesson();
+      (async () => {
+        await speechChain; await sleep(250);
+        if (app.lesson?.activity !== a) return;
+        if (live?.on) { app.lesson.discard = true; await stopLive('user'); }
+        practice({ ubar: R.startU, bar: R.from }, { startU: R.startU, endU: R.endU, hands, pct: tempo_percent / 100, need: clean_reps,
+          lesson: { chunks, ramp: speed_up_to_goal, title: focus, cb: (res) => lessonPracticeDone(a, res) } });
+      })();
+      return `Practice loop starting on bars ${R.from} to ${R.to}${hands !== 'both' ? ' (' + (hands === 'R' ? 'right' : 'left') + ' hand)' : ''} at eighth note = ${eighthBpm(goalSpw() / (tempo_percent / 100))}${chunks.length > 1 ? `, in ${chunks.length} steps` : ''}. End your turn now with a short cue; the result will arrive as a message.`;
+    } },
+  { name: 'guided_exercise', description: 'Give the student an exercise the app cannot check by listening (rhythm variations, blocking chords, playing it in their head, saying note names, marking fingering or breaths in the score, listening to a recording). It shows a card with your instructions and a Done button; when they tap it, an [App: ...] message tells you.',
+    inputSchema: { type: 'object', properties: { title: { type: 'string' }, instructions: { type: 'string', description: 'what to do, step by step, in plain sentences' }, from_bar: { type: 'integer' }, to_bar: { type: 'integer' } }, required: ['title', 'instructions'] },
+    execute: async ({ title, instructions, from_bar, to_bar }) => {
+      const L = app.lesson;
+      if (activityRunning()) return busyMsg();
+      closeGuided();
+      const a = (L.activity = { kind: 'guided', label: title });
+      const card = addMsg('coach lessoncard', '');
+      const b = card._bubble; b.replaceChildren();
+      b.appendChild(el('div', 'kicker', 'Exercise' + (from_bar ? ` · bars ${from_bar}–${to_bar || from_bar}` : '')));
+      b.appendChild(el('div', 'big', title));
+      b.appendChild(el('p', '', instructions));
+      card.appendChild(actionsRow([{ label: 'Done', primary: true, fn: () => { if (app.lesson?.activity !== a) return; closeGuided(); renderLesson(); addMsg('student', 'Done.'); lessonPost(`[App: The student tapped Done on the exercise "${title}".]`); } }]));
+      a.card = card;
+      if (from_bar) showRange(clampBar(from_bar, 1), clampBar(to_bar || from_bar, 1));
+      renderLesson();
+      return 'Exercise card shown. End your turn; you will hear when they tap Done (or they may just tell you).';
+    } },
+  { name: 'demonstrate', description: 'Play bars through the speaker with the notes lit up in the score, then return when it has finished. mode: correct (as written), slow (at speed_percent, default 60), compare (the student\'s own last recording of those bars, then the score).',
+    inputSchema: { type: 'object', properties: { from_bar: { type: 'integer' }, to_bar: { type: 'integer' }, mode: { type: 'string', enum: ['correct', 'slow', 'compare'] }, hands: { type: 'string', enum: ['both', 'R', 'L'] }, speed_percent: { type: 'integer', minimum: 30, maximum: 120 } }, required: ['from_bar', 'to_bar', 'mode'] },
+    execute: async ({ from_bar, to_bar, mode, hands = 'both', speed_percent }) => {
+      if (activityRunning()) return busyMsg();
+      const R = rangeOf(from_bar, to_bar);
+      if (R.endU - R.startU > 11) return 'That is too long to demonstrate; pick 12 bars or fewer.';
+      if (mode === 'compare' && !app.take?.audio) return 'There is no recording of the student yet; use correct or slow.';
+      await speechChain;
+      const pct = speed_percent ? speed_percent / 100 : mode === 'slow' ? 0.6 : 1;
+      const W = await playPhrase(R.startU, mode, { startU: R.startU, endU: R.endU, pct, repeats: 1, hands, spw: goalSpw() });
+      const ms = (W.durationSec || 3) * 1000;
+      for (let t = 0; t < ms + 400 && playing; t += 200) await sleep(200);
+      return `Played bars ${W.fromBar} to ${W.toBar} (${mode}${hands !== 'both' ? ', ' + (hands === 'R' ? 'right' : 'left') + ' hand' : ''}).`;
+    } },
+  { name: 'show_bars', description: 'Highlight bars in the score and scroll to them, e.g. while you explain something.',
+    inputSchema: { type: 'object', properties: { from_bar: { type: 'integer' }, to_bar: { type: 'integer' } }, required: ['from_bar'] },
+    execute: async ({ from_bar, to_bar }) => { const a = clampBar(from_bar, 1), b = Math.max(a, clampBar(to_bar || from_bar, a)); showRange(a, b); return `Showing bars ${a} to ${b}.`; } },
+  { name: 'stop_activity', description: 'Stop whatever the student is doing now (listening, practice loop, exercise card) without reporting a result, e.g. when they want to change plans.',
+    inputSchema: { type: 'object', properties: {} },
+    execute: async () => { const had = app.lesson.activity?.label; await lessonStopAll(); return had ? 'Stopped: ' + had : 'Nothing was running.'; } },
+  { name: 'assign_homework', description: 'Assign practice for the days until the next lesson. Replaces any earlier homework. Shown to the student and remembered for next lesson.',
+    inputSchema: { type: 'object', properties: { items: { type: 'array', items: { type: 'object', properties: { title: { type: 'string' }, bars: { type: 'string', description: 'e.g. "12-16"' }, how: { type: 'string', description: 'exactly how to practice it' }, minutes_per_day: { type: 'integer' } }, required: ['title', 'how'] } } }, required: ['items'] },
+    execute: async ({ items }) => {
+      const hw = items.slice(0, 6).map((h) => ({ ...h, at: Date.now() }));
+      store.set('homework', hw);
+      const card = addMsg('coach lessoncard', '');
+      const b = card._bubble; b.replaceChildren();
+      b.appendChild(el('div', 'kicker', 'Homework'));
+      for (const h of hw) { const r = el('div', 'hw'); r.appendChild(el('b', '', h.title + (h.bars ? ` · bars ${h.bars}` : '') + (h.minutes_per_day ? ` · ${h.minutes_per_day} min a day` : ''))); r.appendChild(el('p', '', h.how)); b.appendChild(r); }
+      renderLesson();
+      return 'Homework saved and shown.';
+    } },
+  { name: 'end_lesson', description: 'End the lesson after you have summed up and assigned homework. Saves your notes for the next lesson.',
+    inputSchema: { type: 'object', properties: { summary_for_student: { type: 'string', description: 'two or three sentences: what you worked on, what improved, what to focus on' }, notes_for_next_lesson: { type: 'string', description: 'notes for yourself: where they are, what worked, what to check first next time' } }, required: ['summary_for_student', 'notes_for_next_lesson'] },
+    execute: async ({ summary_for_student, notes_for_next_lesson }) => {
+      const L = app.lesson; if (!L) return 'No lesson running.';
+      const log = lessonsLog(); log.push({ at: L.at, minutes: Math.round((Date.now() - L.at) / 60000), summary: summary_for_student, notes: notes_for_next_lesson, agenda: L.agenda });
+      store.set('lessons', log.slice(-12));
+      setTimeout(() => finishLesson(summary_for_student), 50);
+      return 'Lesson ended and notes saved. Say goodbye in one short sentence, or nothing if you already did.';
+    } },
+];
+
+async function lessonStopAll() {
+  const L = app.lesson; if (!L) return;
+  const a = L.activity; L.activity = null;
+  closeGuided();
+  if (a?.kind === 'practice' && prac) { if (prac.lesson) prac.lesson.cb = null; await stopPractice(true); }
+  if (live?.on) { L.discard = true; await stopLive('user'); }
+  app.lessonStops = null;
+  renderLesson();
+}
+function finishLesson(summary) {
+  const L = app.lesson; if (!L) return;
+  lessonStopAll().then(() => {
+    app.lesson = null; app.lessonStops = null;
+    document.body.classList.remove('inlesson');
+    setStart(null);
+    const card = addMsg('coach lessoncard', '');
+    const b = card._bubble; b.replaceChildren();
+    b.appendChild(el('div', 'kicker', `Lesson finished · ${Math.max(1, Math.round((Date.now() - L.at) / 60000))} min`));
+    if (summary) b.appendChild(el('p', '', summary));
+    card.appendChild(actionsRow([{ label: 'New lesson', fn: startLesson }]));
+    renderLesson(); renderPlan();
+  });
+}
+function endLessonClick() {
+  const L = app.lesson; if (!L) return;
+  if (L.ending || L.busy && L.endAsked) { finishLesson(null); return; }
+  L.ending = true; L.endAsked = true; renderLesson();
+  addMsg('student', "Let's stop here for today.");
+  lessonPost("[App: The student tapped End lesson. Stop any activity, sum up in two or three sentences, assign homework if you haven't, and call end_lesson.]");
+  setTimeout(() => { if (app.lesson === L) { L.ending = false; renderLesson(); } }, 20000); // tapping again then ends at once
+}
+
+// a take heard during a lesson goes to the teacher, whatever started it
+function lessonNoTake() {
+  const L = app.lesson; app.lessonStops = null;
+  if (L.discard) { L.discard = false; return; }
+  if (L.activity?.kind === 'playthrough') L.activity = null;
+  renderLesson();
+  lessonPost("[App: The app heard almost no piano (fewer than 4 notes). The device may be too far from the piano, or they didn't start.]");
+}
+function lessonTakeDone(take, { stopper, reason }) {
+  const L = app.lesson; app.lessonStops = null;
+  if (L.discard) { L.discard = false; return; }
+  const a = L.activity?.kind === 'playthrough' ? L.activity : null;
+  if (a) L.activity = null;
+  L.lastTake = take;
+  renderLesson();
+  const cov = take.coverage;
+  if (!cov) { lessonPost(`[App: The app could not match what it heard to ${app.piece.title} (too quiet, too far from the microphone, or different music).]`); return; }
+  const m = stopper ? take.mistakes.find((x) => x.type === stopper.type && x.bar === stopper.bar) || stopper : null;
+  markTake(take, m || undefined);
+  const card = addMsg('coach ' + (m ? 'stop' : 'report'), '');
+  const b = card._bubble; b.replaceChildren();
+  b.appendChild(el('div', 'kicker', (m ? `Stopped at bar ${m.bar} · ` : '') + `Take ${take.id} · bars ${cov.fromBar}–${cov.toBar} · ${Math.round(cov.endT - cov.startT)}s`));
+  if (m) { b.appendChild(el('div', 'big', m.label)); b.appendChild(el('p', '', m.text)); }
+  const conf = take.mistakes.filter((x) => x.conf >= 0.6 && x.type !== 'self_corrected' && x !== m);
+  if (conf.length) b.appendChild(detailsList(`What I heard (${conf.length})`, conf));
+  else if (!m) b.appendChild(el('p', 'muted', 'Clean as far as I could hear.'));
+  const head = a ? `Result of the playthrough you asked for (bars ${a.from}-${a.to}, ${STOPS_TXT[a.stops]}${a.purpose ? ', purpose: ' + a.purpose : ''})` : 'The student played on their own (not an activity you started)';
+  const how = m ? `The app stopped them at bar ${m.bar}: ${m.label}. ${m.text}` : reason === 'user' ? 'The student stopped the listening themselves.' : reason === 'upload' ? 'It came from a recording they uploaded.' : 'They played to the end of the passage, or paused for several seconds.';
+  lessonPost(`[App: ${head}. ${how}\n${takeBrief(take)}]`);
+}
+function pracResult(p, done) {
+  const n = p.results.length, ok = p.results.filter(Boolean).length;
+  const counts = {}; for (const x of p.misses || []) counts[x] = (counts[x] || 0) + 1;
+  const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, v]) => `${k}${v > 1 ? ' ×' + v : ''}`);
+  return { done, tries: n, clean: ok, bars: `${p.fromBar}-${p.toBar}`, hands: p.hands, bpm: eighthBpm(p.goalSpw / p.pct), goal: eighthBpm(p.goalSpw), top };
+}
+function lessonLevelUp() {
+  const P = prac.lesson;
+  if (prac.shrunk) { prac.shrunk = false; [prac.startU, prac.endU] = P.chunks[P.idx || 0]; Object.assign(prac, chunkBars(prac)); renderPractice(); pracSay(`That spot is fixed. Now all of bars ${prac.fromBar}–${prac.toBar} again.`); return; }
+  if (P.ramp && prac.pct < 0.999) { prac.pct = Math.min(1, prac.pct + 0.1); restartMetronome(); renderPractice(); pracSay(`Clean ${prac.need} times. Click up to ♪ = ${eighthBpm(prac.goalSpw / prac.pct)}.`); return; }
+  P.idx = (P.idx || 0) + 1;
+  if (P.idx < P.chunks.length) {
+    [prac.startU, prac.endU] = P.chunks[P.idx]; Object.assign(prac, chunkBars(prac)); renderPractice(); showRange(prac.fromBar, prac.toBar);
+    pracSay(`Good. Now bars ${prac.fromBar}–${prac.toBar}.`); return;
+  }
+  const cb = P.cb; P.cb = null;
+  const res = pracResult(prac, true);
+  stopPractice(true).then(() => cb?.(res));
+}
+function lessonPracticeDone(a, res) {
+  const L = app.lesson; if (!L) return;
+  if (L.activity === a) L.activity = null;
+  renderLesson();
+  lessonPost(`[App: Practice loop ${res.done ? 'finished: they reached the goal' : 'stopped before the goal (they tapped Done, or it was stopped)'}. Bars ${res.bars}, ${res.hands === 'both' ? 'hands together' : res.hands === 'R' ? 'right hand' : 'left hand'}, ${res.clean} clean out of ${res.tries} tries, ending at eighth note = ${res.bpm} (goal ${res.goal}).${res.top.length ? ' What went wrong on the missed tries: ' + res.top.join('; ') + '.' : ''}]`);
+}
+
+function renderLesson() {
+  const box = $('#lesson'); if (!box) return;
+  const L = app.lesson;
+  if (!talk.active) $('#input').placeholder = placeholder();
+  $('#lessonBtn')?.setAttribute('aria-pressed', String(!!L));
+  box.replaceChildren();
+  if (!L) {
+    const hw = homework();
+    box.hidden = !hw.length;
+    if (hw.length) {
+      const d = el('details', 'hwbox'); d.appendChild(el('summary', '', `Your homework (${hw.length})`));
+      for (const h of hw) { const r = el('div', 'hw'); r.appendChild(el('b', '', h.title + (h.bars ? ` · bars ${h.bars}` : '') + (h.minutes_per_day ? ` · ${h.minutes_per_day} min a day` : ''))); r.appendChild(el('p', '', h.how)); d.appendChild(r); }
+      box.appendChild(d);
+    }
+    return;
+  }
+  box.hidden = false;
+  const mins = Math.round((Date.now() - L.at) / 60000);
+  const top = el('div', 'lrow');
+  top.appendChild(el('b', '', 'Lesson'));
+  top.appendChild(el('span', 'lmeta', `${mins} min${L.minutes ? ' of ' + L.minutes : ''}`));
+  top.appendChild(el('span', 'sp'));
+  const end = el('button', 'btn', L.ending ? 'End now' : 'End lesson'); end.type = 'button'; end.onclick = endLessonClick; top.appendChild(end);
+  box.appendChild(top);
+  const now = el('div', 'lnow', L.busy ? 'Your teacher is thinking…' : L.activity ? L.activity.label : talk.on ? 'Your turn: talk or type' : 'Your turn: type, or tap the mic to talk');
+  if (L.busy) now.classList.add('typing');
+  box.appendChild(now);
+  if (L.agenda.length) {
+    const ol = el('ol', 'agenda');
+    L.agenda.forEach((t, i) => { const li = el('li', i < L.current ? 'done' : i === L.current ? 'cur' : '', t); ol.appendChild(li); });
+    box.appendChild(ol);
+  }
+}
+setInterval(() => { if (app.lesson) renderLesson(); }, 30000);
+
+// ---------- talking with the teacher (speech recognition) ----------
+// Talk mode: the mic stays open for the student's voice between turns, and pauses while the teacher
+// talks, while the app listens to the piano, and while something plays.
+const SRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const talk = { on: false, rec: null, active: false, errs: 0 };
+function talkReady() { return talk.on && !live?.on && !prac?.L?.on && !playing && !app.speaking && !document.hidden && !app.lesson?.busy && !app.busy; }
+function talkStart() {
+  if (!SRec || talk.active || !talkReady()) return;
+  const r = new SRec();
+  r.lang = 'en-US'; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1;
+  let fin = '';
+  r.onresult = (e) => { talk.errs = 0; let interim = ''; fin = ''; for (const res of e.results) { if (res.isFinal) fin += res[0].transcript; else interim += res[0].transcript; } $('#input').placeholder = (fin + ' ' + interim).trim() || 'Listening…'; };
+  r.onerror = (e) => {
+    if (e.error === 'no-speech' || e.error === 'aborted') return;
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || ++talk.errs >= 3) { setTalk(false); coach("I can't hear your voice in this browser right now. Type instead, or try Chrome or Safari.", { quiet: true }); }
+  };
+  r.onend = () => { if (talk.rec === r) { talk.active = false; talk.rec = null; } $('#input').placeholder = placeholder(); const t = fin.trim(); if (t && talk.on) sendChat(t); };
+  try { r.start(); talk.rec = r; talk.active = true; } catch { talk.active = false; }
+}
+function talkStop() { const r = talk.rec; talk.rec = null; talk.active = false; try { r?.abort(); } catch {} }
+function setTalk(on) {
+  talk.on = on && !!SRec; talk.errs = 0;
+  $('#dictate').setAttribute('aria-pressed', String(talk.on));
+  if (!talk.on) { talkStop(); stopSpeaking(); }
+  $('#input').placeholder = placeholder();
+  renderLesson();
+}
+function placeholder() { return talk.on ? 'Listening… (or type)' : app.lesson ? 'Talk to your teacher…' : 'Ask your coach…'; }
+setInterval(() => { if (!talk.on) return; if (talk.active && !talkReady()) talkStop(); else if (!talk.active) talkStart(); }, 350);
 
 // ---------- activities: steps the student does and the app checks ----------
 // app.act is the activity in progress: { kind, step, onBar(bar), onTake(take) -> true to hold the usual report, render(box) }
@@ -1700,6 +2144,8 @@ async function boot() {
   $('#startAuto').onclick = () => { setStart(null); $('#startChip').hidden = true; };
   $('#pieces').onclick = openPieces;
   $('#planBtn').onclick = openPlan;
+  $('#lessonBtn').onclick = () => (app.lesson ? endLessonClick() : startLesson());
+  if (SRec) { const b = $('#dictate'); b.hidden = false; b.title = 'Talk to your teacher'; b.onclick = () => setTalk(!talk.on); }
   $('#closePlan').onclick = () => $('#planDlg').close();
   $('#closePieces').onclick = () => $('#piecesDlg').close();
   $('#score').addEventListener('click', (e) => {
@@ -1721,7 +2167,7 @@ async function boot() {
   window.claude?.use?.('sample').then((s) => { app.sample = s; document.body.classList.toggle('ai', !!s); }).catch(() => {});
   window.claude?.use?.('tts').then((t) => { app.tts = t; }).catch(() => {});
   window.claude?.use?.('dictation').then((d) => {
-    app.dict = d; if (!d) return;
+    app.dict = d; if (!d || SRec) return;
     const b = $('#dictate'); b.hidden = false;
     d.onFinal(({ text }) => { $('#input').value = ($('#input').value + ' ' + text).trim(); });
     d.onPartial(({ text }) => { $('#input').placeholder = text || 'Ask your coach…'; });

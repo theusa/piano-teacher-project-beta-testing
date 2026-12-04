@@ -964,7 +964,7 @@ export function priorities(M) {
 }
 
 // ---------- interrupt policy ----------
-export const LEVELS = { strict: 0.4, balanced: 0.65, flow: 0.88 };
+export const LEVELS = { strict: 0.4, balanced: 0.65, flow: 0.88, none: 99 }; // none: a performance run, never stop
 export function shouldStop(m, settings) {
   const ov = settings.overrides?.[m.cat] || 'auto';
   if (ov === 'never') return false;
